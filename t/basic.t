@@ -925,3 +925,104 @@ Connection: close\r
 zz\r
 "
 --- error_code: 400
+
+=== TEST 40: inherited fastcgi and proxy purges: a proxy_pass location uses the proxy purge
+--- http_config eval: $::HttpConfig . "    fastcgi_cache_path " . $::tmp . "/fcgi_cache40 keys_zone=fcgi40_zone:1m;\n"
+--- config
+    fastcgi_cache_purge PURGE from 127.0.0.1;
+    proxy_cache_purge   PURGE from 127.0.0.1;
+    location /cache {
+        proxy_pass        http://backend/origin;
+        proxy_cache       cache_zone;
+        proxy_cache_key   "$uri";
+        proxy_cache_valid 200 1m;
+    }
+    location /origin {
+        return 200 "t40";
+    }
+--- request eval
+["GET /cache/t40", "PURGE /cache/t40", "PURGE /cache/t40"]
+--- error_code eval
+[200, 200, 412]
+
+=== TEST 41: an inherited proxy purge leaves a fastcgi_pass location to its backend
+--- http_config eval: $::HttpConfig
+--- config
+    proxy_cache_purge PURGE from 127.0.0.1;
+    location /f {
+        set $fastcgi_upstream nosuch.invalid:9000;
+        fastcgi_pass $fastcgi_upstream;
+    }
+--- request
+PURGE /f/t41
+--- error_code: 502
+--- error_log
+no resolver defined to resolve nosuch.invalid
+
+=== TEST 42: an inherited purge for the location's upstream wins over a local purge of another protocol
+--- http_config eval: $::HttpConfig . "    fastcgi_cache_path " . $::tmp . "/fcgi_cache42 keys_zone=fcgi42_zone:1m;\n"
+--- config
+    proxy_cache_purge PURGE from 127.0.0.1;
+    location /cache {
+        proxy_pass          http://backend/origin;
+        proxy_cache         cache_zone;
+        proxy_cache_key     "$uri";
+        proxy_cache_valid   200 1m;
+        fastcgi_cache       fcgi42_zone;
+        fastcgi_cache_key   "$uri";
+        fastcgi_cache_purge PURGE from 127.0.0.1;
+    }
+    location /origin {
+        return 200 "t42";
+    }
+--- request eval
+["GET /cache/t42", "PURGE /cache/t42"]
+--- error_code eval
+[200, 200]
+
+=== TEST 43: an if block holding the only proxy_pass still proxies under an inherited purge
+--- http_config eval: $::HttpConfig
+--- config
+    proxy_cache_purge PURGE from 127.0.0.1;
+    location /cache {
+        if ($arg_t) {
+            rewrite ^ /origin break;
+            proxy_pass http://backend;
+        }
+    }
+    location /origin {
+        return 200 "t43";
+    }
+--- request
+GET /cache/x?t=1
+--- response_body chomp
+t43
+
+=== TEST 44: an if block's own fastcgi_pass takes the fastcgi purge over the location's proxy one
+--- http_config eval: $::HttpConfig . "    fastcgi_cache_path " . $::tmp . "/fcgi_cache44 keys_zone=fcgi44_zone:1m;\n"
+--- config
+    fastcgi_cache_purge PURGE from 127.0.0.1;
+    proxy_cache_purge   PURGE from 127.0.0.1;
+    location /warm {
+        proxy_pass        http://backend/origin;
+        proxy_cache       cache_zone;
+        proxy_cache_key   "/cache/t44";
+        proxy_cache_valid 200 1m;
+    }
+    location /cache {
+        proxy_pass        http://backend/origin;
+        proxy_cache       cache_zone;
+        proxy_cache_key   "$uri";
+        fastcgi_cache     fcgi44_zone;
+        fastcgi_cache_key "$uri";
+        if ($arg_t) {
+            fastcgi_pass 127.0.0.1:1;
+        }
+    }
+    location /origin {
+        return 200 "t44";
+    }
+--- request eval
+["GET /warm", "PURGE /cache/t44?t=1", "PURGE /cache/t44"]
+--- error_code eval
+[200, 412, 200]
