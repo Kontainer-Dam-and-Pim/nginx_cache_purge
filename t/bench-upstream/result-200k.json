@@ -1,0 +1,49 @@
+{
+  "files": 200000,
+  "upstream_4.0.2_wildcard": {
+    "status": 202,
+    "body": "{\"key\":\"/w/123/*\",\"key_encoding\":\"utf-8\",\"code\":\"accepted\",\"complete\":false,\"cleanup_pending\":true}",
+    "answered_ms": 0.7,
+    "done_ms": 13537.2,
+    "syscalls_total": 1239516,
+    "syscalls": {
+      "openat": 204113,
+      "getdents64": 8226,
+      "pread64": 600000,
+      "newfstatat": 4096,
+      "fstat": 204113,
+      "close": 204773,
+      "unlinkat": 10
+    },
+    "files_left": 199990
+  },
+  "fork_index_wildcard": {
+    "status": 200,
+    "body": "<html><head><title>Cache Purge</title></head><body bgcolor=\"white\"><center><h1>Cache Purge</h1><p>Key: /w/123/*</p><p>St",
+    "answered_ms": 1.0,
+    "done_ms": 1.2,
+    "syscalls_total": 50,
+    "syscalls": {
+      "close": 2,
+      "unlink": 10
+    },
+    "files_left": 199990
+  },
+  "upstream_4.0.2_generation_exact": {
+    "status": 200,
+    "body": "{\"key\":\"/g/123/1230.jpg\",\"key_encoding\":\"utf-8\",\"code\":\"invalidated\",\"complete\":true,\"cleanup_pending\":true}",
+    "answered_ms": 0.8,
+    "done_ms": 12774.2,
+    "syscalls_total": 1239127,
+    "syscalls": {
+      "openat": 204113,
+      "getdents64": 8226,
+      "pread64": 600000,
+      "newfstatat": 4096,
+      "fstat": 204113,
+      "close": 204735,
+      "unlinkat": 1
+    },
+    "files_left": 199999
+  }
+}
