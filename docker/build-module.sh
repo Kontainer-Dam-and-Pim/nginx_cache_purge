@@ -7,11 +7,11 @@ number=$(echo "$version" | awk -F. '{ printf "%d%03d%03d", $1, $2, $3 }')
 if [ "$number" -lt 1021005 ]; then
     pcre_apk=pcre-dev
     pcre_deb=libpcre3-dev
-    pcre_rpm=pcre-devel
+    pcre_rpm=pcre
 else
     pcre_apk=pcre2-dev
     pcre_deb=libpcre2-dev
-    pcre_rpm=pcre2-devel
+    pcre_rpm=pcre2
 fi
 
 # shellcheck source=/dev/null
@@ -40,8 +40,12 @@ case $ID in
             build-essential libssl-dev zlib1g-dev "$pcre_deb"
         ;;
     rocky)
+        openssl_version=$(rpm -q --qf '%{evr}' openssl-libs)
+        zlib_version=$(rpm -q --qf '%{evr}' zlib)
+        pcre_version=$(rpm -q --qf '%{evr}' "$pcre_rpm")
         dnf -y install gcc make tar gzip redhat-rpm-config \
-            openssl-devel zlib-devel "$pcre_rpm"
+            "openssl-devel-$openssl_version" "zlib-devel-$zlib_version" \
+            "$pcre_rpm-devel-$pcre_version"
         ;;
     *)
         echo "build-module.sh: no build recipe for $ID" >&2
