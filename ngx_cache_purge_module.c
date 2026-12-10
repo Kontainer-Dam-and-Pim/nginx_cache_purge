@@ -362,24 +362,8 @@ typedef struct {
 # endif
 } ngx_http_cache_purge_loc_conf_t;
 
-typedef struct {
-    u_char                 *key_partial;
-    ngx_uint_t              key_len;
-    u_char                 *key_buffer;     /* key_len + 1 */
-    ngx_uint_t              files_deleted;
-    ngx_uint_t              files_checked;
-    ngx_uint_t              delete_errors;
-    /*
-     * cache is set by ngx_http_cache_purge_delete_variants() so that
-     * delete_exact_file can update shm metadata (sh->size, node->exists,
-     * node->fs_size) for each variant it deletes.  NULL in all other walk
-     * contexts where metadata updates are not needed.
-     */
-    ngx_http_file_cache_t  *cache;
-} ngx_http_cache_purge_walk_ctx_t;
-
 /*
- * Cache directory scanner used by wildcard and purge_all purges.
+ * Cache directory scanner used by wildcard, purge_all and vary-aware purges.
  *
  * Compared with ngx_walk_tree() + a file handler it
  *   - trusts readdir()'s d_type instead of stat()ing every entry,
@@ -404,6 +388,8 @@ typedef struct {
 
 typedef struct {
     ngx_http_cache_purge_patterns_t  pats;
+    ngx_str_t               exact;
+    u_char                 *exact_buf;
     ngx_http_file_cache_t  *cache;          /* NULL: no shm accounting */
     ngx_log_t              *log;
     DIR                    *dirs[NGX_CACHE_PURGE_WALK_DEPTH];
@@ -590,6 +576,7 @@ typedef struct {
 typedef struct {
     ngx_http_cache_purge_scan_t    scan;
     u_char                         path[NGX_MAX_PATH];
+    size_t                         root;
     ngx_uint_t                     max;
     size_t                         read_len;    /* 0: names only */
     time_t                         since;       /* unchanged since: skip */
@@ -722,8 +709,10 @@ static ngx_int_t ngx_http_cache_purge_patterns_init(
     ngx_log_t *log);
 static ngx_flag_t ngx_http_cache_purge_patterns_match(
     ngx_http_cache_purge_patterns_t *p, u_char *key, size_t len);
+static int ngx_http_cache_purge_open_dir(u_char *path, size_t root,
+    size_t len);
 static ngx_int_t ngx_http_cache_purge_scan_open(
-    ngx_http_cache_purge_scan_t *s, ngx_str_t *root);
+    ngx_http_cache_purge_scan_t *s, u_char *path, size_t root, size_t len);
 static void ngx_http_cache_purge_scan_close(ngx_http_cache_purge_scan_t *s);
 static ngx_int_t ngx_http_cache_purge_scan_next(ngx_http_cache_purge_scan_t *s,
     int *dir_fd, ngx_str_t *name);
@@ -809,23 +798,6 @@ static char *ngx_http_cache_purge_index_conf(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static char *ngx_http_cache_purge_thread_pool_conf(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
-static ngx_int_t ngx_http_purge_file_cache_noop(ngx_tree_ctx_t *ctx,
-    ngx_str_t *path);
-/*
- * ngx_http_purge_file_cache_delete_exact_file:
- *
- * Vary-aware exact-match handler.  Reads (key_len + 1) bytes from the
- * cache file at the KEY: offset.  Deletes the file only when:
- *   - the first key_len bytes match key_partial exactly (case-insensitive), AND
- *   - the byte immediately following the key is '\n'
- *
- * The '\n' check confirms the stored key is exactly key_len characters, so
- * keys that are longer but share a common prefix are not matched.  Because all
- * Vary variants of an entry store the same KEY: string, this walk removes every
- * variant file regardless of the filesystem path each one occupies.
- */
-static ngx_int_t ngx_http_purge_file_cache_delete_exact_file(
-    ngx_tree_ctx_t *ctx, ngx_str_t *path);
 static void ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
     ngx_str_t *path);
 
@@ -3131,186 +3103,6 @@ ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
     ngx_shmtx_unlock(&cache->shpool->mutex);
 }
 
-/*
- * Exact-match walk handler (vary-aware).
- *
- * Reads (key_len + 1) bytes from the KEY: region of each cache file.
- * The file is deleted only when:
- *   - the first key_len bytes match key_partial exactly (case-insensitive), AND
- *   - the byte at position key_len is '\n' (exact-length confirmation)
- *
- * The '\n' check prevents false matches against keys that share a common prefix.
- * Because all Vary variants of a cached response store the same KEY: string,
- * this walk removes every variant file regardless of its filesystem path.
- *
- * The primary file was already deleted by ngx_http_file_cache_purge() which
- * correctly updated its rbtree node.  For each VARIANT file this handler finds,
- * it calls ngx_http_cache_purge_invalidate_node() to clear the variant's own
- * rbtree node metadata BEFORE calling ngx_delete_file(), so that:
- *   - cache->sh->size remains accurate (no phantom disk-space accounting)
- *   - the node's exists flag is cleared (no stale HIT responses)
- *
- * If the primary file appears again during the walk (its node was already
- * cleared), ngx_delete_file() returns ENOENT which is silently ignored.
- * invalidate_node() on an already-cleared node is a no-op (fcn->exists == 0).
- */
-static ngx_int_t
-ngx_http_purge_file_cache_delete_exact_file(ngx_tree_ctx_t *ctx,
-    ngx_str_t *path)
-{
-    ngx_http_cache_purge_walk_ctx_t *wctx;
-    ngx_file_t                       file;
-    ngx_int_t                        n;
-
-    u_char                          *p;
-    ngx_uint_t                       i;
-
-    wctx = ctx->data;
-    wctx->files_checked++;
-
-    if (wctx->key_len == 0) {
-        return NGX_OK;
-    }
-
-    /*
-     * Only a cache file: its name is its md5 in hex.  ngx_walk_tree meets
-     * everything, a "<md5>.<n>" temp file too (use_temp_path=off), which
-     * nginx is still writing and would fail to rename into place.
-     */
-    for (p = path->data + path->len; p > path->data && p[-1] != '/'; p--) {
-        /* void */
-    }
-
-    if ((size_t) (path->data + path->len - p) != 2 * NGX_HTTP_CACHE_KEY_LEN) {
-        return NGX_OK;
-    }
-
-    for (i = 0; i < 2 * NGX_HTTP_CACHE_KEY_LEN; i++) {
-        if (!((p[i] >= '0' && p[i] <= '9') || (p[i] >= 'a' && p[i] <= 'f'))) {
-            return NGX_OK;
-        }
-    }
-
-    /* ngx_walk_tree opens every name: no symlink out, no FIFO to block on */
-    ngx_memzero(&file, sizeof(ngx_file_t));
-    file.fd = open((char *) path->data,
-                   O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
-    if (file.fd == NGX_INVALID_FILE) {
-        return NGX_OK;
-    }
-    file.log = ctx->log;
-
-    /* Read key_len + 1 bytes: the key string followed by its '\n' terminator */
-    n = ngx_http_cache_purge_read_key_fd(file.fd, wctx->key_buffer,
-                                         wctx->key_len + 1);
-    ngx_close_file(file.fd);
-
-    if (n != (ngx_int_t)(wctx->key_len + 1)) {
-        return NGX_OK;
-    }
-
-    /* Exact-length check: the next byte must be '\n' */
-    if (wctx->key_buffer[wctx->key_len] != '\n') {
-        return NGX_OK;
-    }
-
-    if (ngx_strncasecmp(wctx->key_buffer, wctx->key_partial,
-                        wctx->key_len) != 0)
-    {
-        return NGX_OK;
-    }
-
-    /*
-     * Key confirmed.  Update the rbtree node's shared-memory metadata
-     * BEFORE deleting the file.  This keeps cache->sh->size accurate and
-     * prevents subsequent requests from getting a stale HIT on a missing file.
-     */
-    if (wctx->cache != NULL) {
-        ngx_http_cache_purge_invalidate_node(wctx->cache, path);
-    }
-
-    if (ngx_delete_file(path->data) == NGX_FILE_ERROR) {
-        /* ENOENT: primary file was already deleted -- not an error */
-        if (ngx_errno != NGX_ENOENT) {
-            ngx_log_error(NGX_LOG_CRIT, ctx->log, ngx_errno,
-                          "ngx_cache_purge: could not delete \"%V\"", path);
-            wctx->delete_errors++;
-        }
-    } else {
-        wctx->files_deleted++;
-    }
-
-    return NGX_OK;
-}
-
-/*
- * Walk the cache directory and delete all files whose KEY: string matches
- * the purged key exactly.  Called after every exact purge when
- * cache_purge_vary_aware is on, whether or not ngx_http_file_cache_purge()
- * found the file of the request's own variant.
- */
-static ngx_int_t
-ngx_http_cache_purge_delete_variants(ngx_http_request_t *r,
-    ngx_http_file_cache_t *cache, ngx_uint_t *deleted)
-{
-    ngx_http_cache_purge_walk_ctx_t  ctx;
-    ngx_tree_ctx_t                   tree;
-    ngx_str_t                       *key;
-
-    *deleted = 0;
-    key = r->cache->keys.elts;
-
-    if (key[0].len == 0) {
-        return NGX_OK;
-    }
-
-    ngx_memzero(&ctx,  sizeof(ngx_http_cache_purge_walk_ctx_t));
-    ngx_memzero(&tree, sizeof(ngx_tree_ctx_t));
-
-    ctx.key_partial = key[0].data;
-    ctx.key_len     = key[0].len;
-    ctx.cache       = cache;   /* enables shm metadata updates in the walk */
-
-    /* the key and its '\n', whatever its length */
-    ctx.key_buffer = ngx_pnalloc(r->pool, key[0].len + 1);
-    if (ctx.key_buffer == NULL) {
-        return NGX_ERROR;
-    }
-
-    tree.file_handler      = ngx_http_purge_file_cache_delete_exact_file;
-    tree.pre_tree_handler  = ngx_http_purge_file_cache_noop;
-    tree.post_tree_handler = ngx_http_purge_file_cache_noop;
-    tree.spec_handler      = ngx_http_purge_file_cache_noop;
-    tree.data              = &ctx;
-    tree.log               = ngx_cycle->log;
-
-    if (ngx_walk_tree(&tree, &cache->path->name) != NGX_OK
-        || ctx.delete_errors != 0)
-    {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "ngx_cache_purge: vary-aware walk of \"%V\" for key "
-                      "\"%V\" incomplete, %ui file(s) could not be deleted",
-                      &cache->path->name, &key[0], ctx.delete_errors);
-        return NGX_ERROR;
-    }
-
-    *deleted = ctx.files_deleted;
-
-    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                   "ngx_cache_purge: vary-aware walk deleted %ui variant(s) "
-                   "for key \"%V\"", ctx.files_deleted, &key[0]);
-
-    return NGX_OK;
-}
-
-static ngx_int_t
-ngx_http_purge_file_cache_noop(ngx_tree_ctx_t *ctx, ngx_str_t *path)
-{
-    (void) ctx;
-    (void) path;
-    return NGX_OK;
-}
-
 /* -- cache directory scanner -------------------------------------------- */
 
 # if (NGX_HTTP_FASTCGI)
@@ -3516,21 +3308,101 @@ ngx_http_cache_purge_patterns_match(ngx_http_cache_purge_patterns_t *p,
     return len >= pat->len && ngx_memcmp(pat->data, key, pat->len) == 0;
 }
 
-static ngx_int_t
-ngx_http_cache_purge_scan_open(ngx_http_cache_purge_scan_t *s,
-    ngx_str_t *root)
+static ngx_flag_t
+ngx_http_cache_purge_foreign_dir(ngx_log_t *log, ngx_err_t err, u_char *path,
+    size_t len)
 {
-    DIR  *dir;
+    if (err != NGX_ELOOP && err != NGX_ENOTDIR) {
+        return 0;
+    }
 
-    /* root->data is NUL-terminated: cache paths from the configuration and
-     * the copies made by enqueue both are */
-    dir = opendir((const char *) root->data);
-    if (dir == NULL) {
-        if (ngx_errno == NGX_ENOENT) {
-            return NGX_DECLINED;        /* levels= directories come lazily */
+    ngx_log_error(NGX_LOG_WARN, log, err,
+                  "ngx_cache_purge: \"%*s\" is not a directory of the cache, "
+                  "skipped", len, path);
+
+    return 1;
+}
+
+static int
+ngx_http_cache_purge_open_dir(u_char *path, size_t root, size_t len)
+{
+    u_char     *p, *end, *slash;
+    u_char      name[NGX_MAX_PATH];
+    ngx_err_t   err;
+    int         fd, sub;
+
+    if (root >= NGX_MAX_PATH) {
+        ngx_set_errno(NGX_ENAMETOOLONG);
+        return -1;
+    }
+
+    ngx_memcpy(name, path, root);
+    name[root] = '\0';
+
+    fd = open((char *) name, O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+
+    p   = path + root;
+    end = path + len;
+
+    while (fd != -1 && p < end) {
+
+        if (*p == '/') {
+            p++;
+            continue;
         }
-        ngx_log_error(NGX_LOG_CRIT, s->log, ngx_errno,
-                      "ngx_cache_purge: opendir() \"%V\" failed", root);
+
+        slash = ngx_strlchr(p, end, '/');
+        if (slash == NULL) {
+            slash = end;
+        }
+
+        ngx_memcpy(name, p, slash - p);
+        name[slash - p] = '\0';
+
+        sub = openat(fd, (char *) name,
+                     O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        err = ngx_errno;
+        (void) close(fd);
+        ngx_set_errno(err);
+
+        fd = sub;
+        p  = slash;
+    }
+
+    return fd;
+}
+
+static ngx_int_t
+ngx_http_cache_purge_scan_open(ngx_http_cache_purge_scan_t *s, u_char *path,
+    size_t root, size_t len)
+{
+    DIR        *dir;
+    ngx_err_t   err;
+    int         fd;
+
+    fd = ngx_http_cache_purge_open_dir(path, root, len);
+
+    if (fd == -1) {
+        err = ngx_errno;
+
+        if (err == NGX_ENOENT
+            || ngx_http_cache_purge_foreign_dir(s->log, err, path, len))
+        {
+            return NGX_DECLINED;
+        }
+
+        ngx_log_error(NGX_LOG_CRIT, s->log, err,
+                      "ngx_cache_purge: open() \"%*s\" failed", len, path);
+        return NGX_ERROR;
+    }
+
+    dir = fdopendir(fd);
+    if (dir == NULL) {
+        err = ngx_errno;
+        (void) close(fd);
+        ngx_set_errno(err);
+        ngx_log_error(NGX_LOG_CRIT, s->log, err,
+                      "ngx_cache_purge: fdopendir() \"%*s\" failed", len, path);
         return NGX_ERROR;
     }
 
@@ -3606,8 +3478,11 @@ ngx_http_cache_purge_scan_next(ngx_http_cache_purge_scan_t *s, int *dir_fd,
             fd = openat(*dir_fd, de->d_name,
                         O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
             if (fd == -1) {
-                /* ELOOP: swapped for a symlink since readdir, not ours */
-                if (ngx_errno != NGX_ENOENT && ngx_errno != NGX_ELOOP) {
+                if (ngx_errno != NGX_ENOENT
+                    && !ngx_http_cache_purge_foreign_dir(s->log, ngx_errno,
+                                                         (u_char *) de->d_name,
+                                                         ngx_strlen(de->d_name)))
+                {
                     s->errors++;
 
                     if (ngx_errno == NGX_EMFILE || ngx_errno == NGX_ENFILE) {
@@ -3783,7 +3658,15 @@ ngx_http_cache_purge_scan(ngx_http_cache_purge_scan_t *s, ngx_msec_t budget)
 
         s->files_checked++;
 
-        if (s->pats.match_all) {
+        if (s->exact.data != NULL) {
+            n = ngx_http_cache_purge_read_key(dir_fd, (char *) name.data,
+                                              s->exact_buf, s->exact.len + 1);
+            match = n == (ssize_t) s->exact.len + 1
+                    && s->exact_buf[s->exact.len] == LF
+                    && ngx_strncasecmp(s->exact_buf, s->exact.data,
+                                       s->exact.len) == 0;
+
+        } else if (s->pats.match_all) {
             match = 1;
 
         } else {
@@ -3867,7 +3750,9 @@ ngx_http_cache_purge_scan_sync(ngx_http_request_t *r,
         return 0;
     }
 
-    rc = ngx_http_cache_purge_scan_open(&s, &cache->path->name);
+    rc = ngx_http_cache_purge_scan_open(&s, cache->path->name.data,
+                                        cache->path->name.len,
+                                        cache->path->name.len);
 
     if (rc != NGX_OK) {
         /* NGX_DECLINED: no cache directory yet, so nothing cached */
@@ -4874,7 +4759,7 @@ ngx_http_cache_purge_io_start(ngx_http_cache_purge_io_t *io, ngx_pool_t *pool,
 
 static int
 ngx_http_cache_purge_dirfd_open(ngx_http_cache_purge_index_t *ix,
-    ngx_uint_t u, u_char *dir, ngx_atomic_uint_t old)
+    ngx_uint_t u, u_char *name, size_t dir, ngx_atomic_uint_t old)
 {
     int  fd;
 
@@ -4884,13 +4769,12 @@ ngx_http_cache_purge_dirfd_open(ngx_http_cache_purge_index_t *ix,
         return -1;
     }
 
-    fd = open((char *) dir, O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    fd = ngx_http_cache_purge_open_dir(name, ix->cache->path->name.len, dir);
     if (fd == -1) {
         return -1;
     }
 
     if (!ngx_atomic_cmp_set(&ix->dirfds[u], old, (ngx_atomic_uint_t) fd)) {
-        /* another thread was first */
         (void) close(fd);
         fd = (int) (ngx_atomic_int_t) ix->dirfds[u];
         return fd;
@@ -4901,97 +4785,158 @@ ngx_http_cache_purge_dirfd_open(ngx_http_cache_purge_index_t *ix,
     return fd;
 }
 
-/*
- * Unlink the cache file of md5.  NGX_OK deleted, NGX_DECLINED not there,
- * NGX_ERROR otherwise (logged).  Thread-safe: file system and ix->dirfds.
- */
+static ngx_uint_t
+ngx_http_cache_purge_dirfd_unit(ngx_http_cache_purge_index_t *ix,
+    ngx_path_t *path, u_char *name)
+{
+    ngx_uint_t  u;
+    size_t      root;
+
+    if (ix == NULL || ix->dirfds == NULL
+        || ix->dirfd_stale >= NGX_CACHE_PURGE_DIRFD_STALE_MAX)
+    {
+        return NGX_CACHE_PURGE_UNIT_NONE;
+    }
+
+    root = path->name.len;
+    u    = 0;
+
+    if (path->level[0] != 0) {
+        u = (ngx_uint_t) ngx_hextoi(name + root + 1, path->level[0]);
+    }
+
+    if (path->level[1] != 0) {
+        u = (u << (4 * path->level[1]))
+            | (ngx_uint_t) ngx_hextoi(name + root + 2 + path->level[0],
+                                      path->level[1]);
+    }
+
+    return (u < ix->ndirfds) ? u : NGX_CACHE_PURGE_UNIT_NONE;
+}
+
+typedef int (*ngx_http_cache_purge_at_pt)(int dir_fd, const char *name);
+
+static int
+ngx_http_cache_purge_unlink_at(int dir_fd, const char *name)
+{
+    return unlinkat(dir_fd, name, 0);
+}
+
+static int
+ngx_http_cache_purge_stat_at(int dir_fd, const char *name)
+{
+    struct stat  st;
+
+    return fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW);
+}
+
 static size_t ngx_http_cache_purge_md5_path(ngx_http_file_cache_t *cache,
     u_char *md5, u_char *name);
+
+static ngx_int_t
+ngx_http_cache_purge_md5_at(ngx_http_cache_purge_index_t *ix,
+    ngx_http_file_cache_t *cache, u_char *md5, ngx_http_cache_purge_at_pt at,
+    u_char *name)
+{
+    ngx_atomic_uint_t  v;
+    ngx_uint_t         u;
+    ngx_flag_t         owned;
+    ngx_err_t          err;
+    struct stat        st;
+    size_t             len, dir;
+    int                fd, rc;
+
+    len = ngx_http_cache_purge_md5_path(cache, md5, name);
+    if (len == 0) {
+        name[0] = '\0';
+        ngx_set_errno(NGX_ENAMETOOLONG);
+        return NGX_ERROR;
+    }
+
+    dir = len - 2 * NGX_HTTP_CACHE_KEY_LEN - 1;
+    u   = ngx_http_cache_purge_dirfd_unit(ix, cache->path, name);
+    fd  = -1;
+
+    if (u != NGX_CACHE_PURGE_UNIT_NONE) {
+        v  = ix->dirfds[u];
+        fd = ((ngx_atomic_int_t) v >= 0)
+             ? (int) (ngx_atomic_int_t) v
+             : ngx_http_cache_purge_dirfd_open(ix, u, name, dir, v);
+    }
+
+    owned = (fd == -1);
+
+    if (owned) {
+        fd = ngx_http_cache_purge_open_dir(name, cache->path->name.len, dir);
+    }
+
+    if (fd == -1) {
+        err = ngx_errno;
+        rc  = -1;
+
+    } else {
+        rc  = at(fd, (char *) name + dir + 1);
+        err = ngx_errno;
+
+        if (rc == -1 && err == NGX_ENOENT && !owned
+            && fstat(fd, &st) == 0 && st.st_nlink == 0)
+        {
+            (void) ngx_atomic_fetch_add(&ix->dirfd_stale, 1);
+
+            fd = ngx_http_cache_purge_dirfd_open(ix, u, name, dir,
+                                                 (ngx_atomic_uint_t) fd);
+            owned = (fd == -1);
+
+            if (owned) {
+                fd = ngx_http_cache_purge_open_dir(name,
+                                                   cache->path->name.len, dir);
+            }
+
+            if (fd == -1) {
+                err = ngx_errno;
+
+            } else {
+                rc  = at(fd, (char *) name + dir + 1);
+                err = ngx_errno;
+            }
+        }
+
+        if (owned && fd != -1) {
+            (void) close(fd);
+        }
+    }
+
+    if (rc == 0) {
+        return NGX_OK;
+    }
+
+    ngx_set_errno(err);
+
+    if (err == NGX_ENOENT
+        || ngx_http_cache_purge_foreign_dir(ngx_cycle->log, err, name, dir))
+    {
+        return NGX_DECLINED;
+    }
+
+    return NGX_ERROR;
+}
 
 static ngx_int_t
 ngx_http_cache_purge_unlink_md5(ngx_http_cache_purge_index_t *ix,
     ngx_http_file_cache_t *cache, u_char *md5, ngx_log_t *log)
 {
-    ngx_path_t         *path;
-    ngx_atomic_uint_t   v;
-    ngx_uint_t          u, attempt;
-    ngx_err_t           err;
-    struct stat         st;
-    size_t              len, root;
-    u_char              name[NGX_MAX_PATH], dir[NGX_MAX_PATH];
-    int                 fd, rc;
+    ngx_int_t  rc;
+    u_char     name[NGX_MAX_PATH];
 
-    len = ngx_http_cache_purge_md5_path(cache, md5, name);
-    if (len == 0) {
-        return NGX_ERROR;
-    }
+    rc = ngx_http_cache_purge_md5_at(ix, cache, md5,
+                                     ngx_http_cache_purge_unlink_at, name);
 
-    fd   = -1;
-    u    = 0;
-    path = cache->path;
-    root = path->name.len;
-
-    /* levels=a:b: name is root/<a hex>/<b hex>/<md5 hex> */
-    if (ix != NULL && ix->dirfds != NULL && path->level[0] != 0
-        && ix->dirfd_stale < NGX_CACHE_PURGE_DIRFD_STALE_MAX)
-    {
-        u = (ngx_uint_t) ngx_hextoi(name + root + 1, path->level[0]);
-
-        if (path->level[1] != 0) {
-            u = (u << (4 * path->level[1]))
-                | (ngx_uint_t) ngx_hextoi(name + root + 2 + path->level[0],
-                                          path->level[1]);
-        }
-
-        if (u < ix->ndirfds) {
-            v = ix->dirfds[u];
-
-            if ((ngx_atomic_int_t) v >= 0) {
-                fd = (int) (ngx_atomic_int_t) v;
-
-            } else {
-                ngx_memcpy(dir, name, len - 2 * NGX_HTTP_CACHE_KEY_LEN - 1);
-                dir[len - 2 * NGX_HTTP_CACHE_KEY_LEN - 1] = '\0';
-                fd = ngx_http_cache_purge_dirfd_open(ix, u, dir, v);
-            }
-        }
-    }
-
-    for (attempt = 0; /* void */ ; attempt++) {
-
-        rc = (fd >= 0)
-             ? unlinkat(fd, (char *) name + len - 2 * NGX_HTTP_CACHE_KEY_LEN, 0)
-             : unlink((char *) name);
-
-        if (rc == 0) {
-            return NGX_OK;
-        }
-
-        err = ngx_errno;
-
-        if (err == NGX_ENOENT && fd >= 0 && attempt == 0
-            && fstat(fd, &st) == 0 && st.st_nlink == 0)
-        {
-            /* the directory was removed and maybe made anew: reopen it */
-            (void) ngx_atomic_fetch_add(&ix->dirfd_stale, 1);
-
-            ngx_memcpy(dir, name, len - 2 * NGX_HTTP_CACHE_KEY_LEN - 1);
-            dir[len - 2 * NGX_HTTP_CACHE_KEY_LEN - 1] = '\0';
-
-            fd = ngx_http_cache_purge_dirfd_open(ix, u, dir,
-                                                 (ngx_atomic_uint_t) fd);
-            continue;
-        }
-
-        if (err == NGX_ENOENT || err == NGX_ENOTDIR) {
-            return NGX_DECLINED;
-        }
-
-        ngx_log_error(NGX_LOG_CRIT, log, err,
+    if (rc == NGX_ERROR) {
+        ngx_log_error(NGX_LOG_CRIT, log, ngx_errno,
                       "ngx_cache_purge: could not delete \"%s\"", name);
-
-        return NGX_ERROR;
     }
+
+    return rc;
 }
 
 /* The unlink op */
@@ -5028,7 +4973,7 @@ ngx_http_cache_purge_reader_run(void *data, ngx_log_t *log)
     ngx_http_cache_purge_reader_t  *rd = data;
     ngx_http_cache_purge_scan_t    *s = &rd->scan;
     ngx_http_cache_purge_entry_t   *e;
-    ngx_str_t                       root, name;
+    ngx_str_t                       name;
     ngx_uint_t                      i, m, n, first, reported;
     ngx_int_t                       rc;
     struct stat                     st;
@@ -5045,10 +4990,8 @@ ngx_http_cache_purge_reader_run(void *data, ngx_log_t *log)
     if (!rd->opened) {
         rd->opened = 1;
 
-        root.data = rd->path;
-        root.len  = ngx_strlen(rd->path);
-
-        rc = ngx_http_cache_purge_scan_open(s, &root);
+        rc = ngx_http_cache_purge_scan_open(s, rd->path, rd->root,
+                                            ngx_strlen(rd->path));
 
         if (rc != NGX_OK) {
             /* a directory that does not exist has no files */
@@ -6223,6 +6166,7 @@ ngx_http_cache_purge_slot_setup(ngx_http_cache_purge_slot_t *slot,
 
     ngx_memzero(&rd->scan, sizeof(ngx_http_cache_purge_scan_t));
     rd->scan.log = ngx_cycle->log;
+    rd->root     = cache->path->name.len;
     rd->read_len = read_len;
     rd->since    = since;
     rd->opened   = 0;
@@ -6637,12 +6581,11 @@ ngx_http_cache_purge_refresh_added(ngx_http_cache_purge_index_t *ix,
 {
     ngx_http_cache_purge_index_node_t  *n;
     ngx_http_file_cache_t              *cache = ix->cache;
-    ngx_file_info_t                     fi;
     u_char                              name[NGX_MAX_PATH];
 
-    if (ngx_http_cache_purge_md5_path(cache, ik->md5, name) != 0
-        && ngx_file_info(name, &fi) == NGX_FILE_ERROR
-        && ngx_errno == NGX_ENOENT)
+    if (ngx_http_cache_purge_md5_at(ix, cache, ik->md5,
+                                    ngx_http_cache_purge_stat_at, name)
+        == NGX_DECLINED)
     {
         ngx_shmtx_lock(&cache->shpool->mutex);
 
@@ -8085,9 +8028,7 @@ ngx_http_cache_purge_worker_init_indexes(ngx_cycle_t *cycle,
         ix[i].ndirfds = 0;
         ix[i].dirfd_stale = 0;
 
-        /* only for levels= of up to two: the unit is the directory */
         if (ngx_cache_purge_dirfds_budget == 0
-            || ix[i].cache->path->level[0] == 0
             || ix[i].cache->path->level[2] != 0)
         {
             continue;
@@ -9820,28 +9761,13 @@ ngx_http_cache_purge_not_found(ngx_http_cache_purge_main_conf_t *cmcf)
            : NGX_HTTP_NOT_FOUND;
 }
 
-/*
- * Vary-aware cleanup: the request's own headers pick one variant, whose
- * file may be gone (or never cached) while the others are not.  All
- * variant files share the same KEY: string, which the walk matches exactly.
- */
 static ngx_int_t
-ngx_http_cache_purge_exact_answer(ngx_http_request_t *r,
+ngx_http_cache_purge_exact_status(ngx_http_request_t *r,
     ngx_http_cache_purge_main_conf_t *cmcf, ngx_flag_t found)
 {
-    ngx_str_t   status;
-    ngx_uint_t  variants;
+    ngx_str_t  status;
 
-    variants = 0;
-
-    if (cmcf != NULL && cmcf->vary_aware
-        && ngx_http_cache_purge_delete_variants(r, r->cache->file_cache,
-                                                &variants) != NGX_OK)
-    {
-        return NGX_HTTP_INTERNAL_SERVER_ERROR;
-    }
-
-    if (!found && variants == 0) {
+    if (!found) {
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "ngx_cache_purge: key \"%V\" not found in cache",
                        (ngx_str_t *) r->cache->keys.elts);
@@ -9851,6 +9777,95 @@ ngx_http_cache_purge_exact_answer(ngx_http_request_t *r,
     ngx_str_set(&status, "purged");
 
     return ngx_http_cache_purge_send_response(r, &status);
+}
+
+static ngx_int_t
+ngx_http_cache_purge_delete_variants(ngx_http_request_t *r,
+    ngx_http_file_cache_t *cache, ngx_uint_t *deleted)
+{
+    ngx_http_cache_purge_scan_t   s;
+    ngx_str_t                    *key;
+    ngx_uint_t                    i;
+    ngx_int_t                     rc;
+    u_char                       *p;
+
+    *deleted = 0;
+
+    ngx_memzero(&s, sizeof(ngx_http_cache_purge_scan_t));
+    s.log   = r->connection->log;
+    s.cache = cache;
+
+    key = r->cache->keys.elts;
+
+    for (i = 0; i < r->cache->keys.nelts; i++) {
+        s.exact.len += key[i].len;
+    }
+
+    if (s.exact.len == 0) {
+        return NGX_OK;
+    }
+
+    s.exact.data = ngx_pnalloc(r->pool, 2 * s.exact.len + 1);
+    if (s.exact.data == NULL) {
+        return NGX_ERROR;
+    }
+
+    for (p = s.exact.data, i = 0; i < r->cache->keys.nelts; i++) {
+        p = ngx_cpymem(p, key[i].data, key[i].len);
+    }
+
+    s.exact_buf = s.exact.data + s.exact.len;
+
+    rc = ngx_http_cache_purge_scan_open(&s, cache->path->name.data,
+                                        cache->path->name.len,
+                                        cache->path->name.len);
+    if (rc == NGX_DECLINED) {
+        return NGX_OK;
+    }
+
+    if (rc != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    (void) ngx_http_cache_purge_scan(&s, 0);
+    ngx_http_cache_purge_scan_close(&s);
+
+    if (s.errors != 0 || s.delete_errors != 0) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ngx_cache_purge: vary-aware walk of \"%V\" for key "
+                      "\"%V\" incomplete, %ui file(s) could not be deleted",
+                      &cache->path->name, &s.exact, s.delete_errors);
+        return NGX_ERROR;
+    }
+
+    *deleted = s.files_deleted;
+
+    ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "ngx_cache_purge: vary-aware walk checked %ui file(s), "
+                   "deleted %ui variant(s) for key \"%V\"", s.files_checked,
+                   s.files_deleted, &s.exact);
+
+    return NGX_OK;
+}
+
+static ngx_int_t
+ngx_http_cache_purge_exact_answer(ngx_http_request_t *r,
+    ngx_http_cache_purge_main_conf_t *cmcf, ngx_flag_t found)
+{
+    ngx_uint_t  variants;
+
+    if (cmcf == NULL || !cmcf->vary_aware) {
+        return ngx_http_cache_purge_exact_status(r, cmcf, found);
+    }
+
+    if (ngx_http_cache_purge_delete_variants(r, r->cache->file_cache,
+                                             &variants)
+        != NGX_OK)
+    {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    return ngx_http_cache_purge_exact_status(r, cmcf, found || variants);
 }
 
 void
@@ -9896,6 +9911,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 {
     ngx_http_file_cache_t *cache;
     ngx_http_cache_t      *c;
+    ngx_int_t              rc;
 
     switch (ngx_http_file_cache_open(r)) {
     case NGX_OK:
@@ -9944,14 +9960,14 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
 
-    if (ngx_delete_file(c->file.name.data) == NGX_FILE_ERROR) {
-        if (ngx_errno == NGX_ENOENT) {
-            return NGX_DECLINED;
-        }
+    rc = ngx_http_cache_purge_unlink_md5(
+             ngx_http_cache_purge_index_of_cache(
+                 ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module),
+                 cache),
+             cache, c->key, r->connection->log);
 
-        ngx_log_error(NGX_LOG_CRIT, r->connection->log, ngx_errno,
-                      "ngx_cache_purge: could not delete \"%V\"", &c->file.name);
-        return NGX_ERROR;
+    if (rc != NGX_OK) {
+        return rc;
     }
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,

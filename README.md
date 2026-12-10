@@ -927,6 +927,13 @@ and `cache_purge_throttle_ms`.
   limit shared memory consumption under request floods.
 - Consider pairing purge locations with `limit_req` to rate-limit purge
   requests independently of normal traffic.
+- Below the configured cache path, the module opens and deletes nothing by a
+  path name: every directory is opened relative to its parent with
+  `O_NOFOLLOW`, and every file is read and unlinked relative to its
+  directory. A level directory replaced by a symbolic link is skipped with a
+  `warn` line ("is not a directory of the cache"), so neither a walk nor a
+  purge reaches files outside the cache. nginx itself still follows such a
+  link when it serves from the cache.
 
 ---
 
