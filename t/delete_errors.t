@@ -82,3 +82,17 @@ $l
 ["Accept-Encoding: gzip", ""]
 --- error_code eval
 [200, 500]
+
+=== TEST 5: vary-aware purge whose indexed variant cannot be deleted
+--- http_config eval
+$::HttpConfig . "    cache_purge_vary_aware on;
+    cache_purge_background_queue on;
+    cache_purge_index 1m;
+"
+--- config eval: $::Location
+--- request eval
+["GET /cache/vary-indexed", "PURGE /cache/vary-indexed"]
+--- more_headers eval
+["Accept-Encoding: gzip", ""]
+--- error_code eval
+[200, 500]

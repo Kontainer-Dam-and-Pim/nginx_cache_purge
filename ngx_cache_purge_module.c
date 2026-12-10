@@ -220,6 +220,7 @@ typedef struct ngx_http_cache_purge_queue_lane_s ngx_http_cache_purge_queue_lane
 typedef struct ngx_http_cache_purge_queue_s      ngx_http_cache_purge_queue_t;
 typedef struct ngx_http_cache_purge_main_conf_s  ngx_http_cache_purge_main_conf_t;
 typedef struct ngx_http_cache_purge_io_s         ngx_http_cache_purge_io_t;
+typedef void (*ngx_http_cache_purge_io_done_pt)(ngx_http_cache_purge_io_t *io);
 typedef struct ngx_http_cache_purge_slot_s       ngx_http_cache_purge_slot_t;
 
 
@@ -525,7 +526,7 @@ typedef struct {
 struct ngx_http_cache_purge_io_s {
     void                  (*handler)(void *data, ngx_log_t *log);
     void                   *data;
-    void                  (*done)(ngx_http_cache_purge_io_t *io);
+    ngx_http_cache_purge_io_done_pt  done;
     void                   *owner;
     ngx_flag_t              busy;           /* in a thread */
     /* the op's time limit if it runs inline, cleared if it goes to a thread
@@ -671,6 +672,7 @@ typedef struct {
     ngx_flag_t                    purge_all;
     ngx_flag_t                    more;
     ngx_flag_t                    waiting;  /* counted in _waiting */
+    ngx_flag_t                    found;
     ngx_uint_t                    state;
     ngx_http_cache_purge_del_t    del;
 } ngx_http_cache_purge_request_t;
@@ -4550,6 +4552,33 @@ ngx_http_cache_purge_index_pending_cleanup(void *data)
     ngx_http_cache_purge_index_unlock(ix);
 }
 
+static size_t
+ngx_http_cache_purge_index_key(ngx_http_cache_t *c, u_char *buf,
+    ngx_flag_t *whole)
+{
+    ngx_str_t   *key;
+    ngx_uint_t   i;
+    size_t       len, n;
+
+    key    = c->keys.elts;
+    len    = 0;
+    *whole = 1;
+
+    for (i = 0; i < c->keys.nelts; i++) {
+        n = ngx_min(key[i].len, NGX_CACHE_PURGE_KEY_MAX_LEN - 1 - len);
+        ngx_memcpy(buf + len, key[i].data, n);
+        len += n;
+
+        if (len == NGX_CACHE_PURGE_KEY_MAX_LEN - 1) {
+            *whole = 0;
+        }
+    }
+
+    ngx_strlow(buf, buf, len);
+
+    return len;
+}
+
 /* Header filter: record the key of a response that is going to a cache */
 static void
 ngx_http_cache_purge_index_record(ngx_http_request_t *r,
@@ -4561,26 +4590,14 @@ ngx_http_cache_purge_index_record(ngx_http_request_t *r,
     ngx_http_cache_purge_peek_t            pk;
     ngx_http_cache_t                      *c;
     ngx_pool_cleanup_t                    *cln;
-    ngx_str_t                             *key;
     ngx_uint_t                             i;
     ngx_int_t                              rc;
-    ngx_flag_t                             known;
-    size_t                                 len, n;
+    ngx_flag_t                             known, whole;
+    size_t                                 len;
     u_char                                 buf[NGX_CACHE_PURGE_KEY_MAX_LEN];
 
     c   = r->cache;
-    key = c->keys.elts;
-    len = 0;
-
-    /* the KEY: line of the cache file, truncated like the index keeps it:
-     * a truncated key still matches every prefix a purge may carry */
-    for (i = 0; i < c->keys.nelts; i++) {
-        n = ngx_min(key[i].len, NGX_CACHE_PURGE_KEY_MAX_LEN - 1 - len);
-        ngx_memcpy(buf + len, key[i].data, n);
-        len += n;
-    }
-
-    ngx_strlow(buf, buf, len);
+    len = ngx_http_cache_purge_index_key(c, buf, &whole);
 
     /* r->pool is the main request's pool, for subrequests too */
     p = ngx_pcalloc(r->pool,
@@ -5378,9 +5395,19 @@ ngx_http_cache_purge_del_finish(ngx_http_cache_purge_del_t *del,
  * a process that dies in between leaves at worst a stale entry, never an
  * unindexed file.  Key copies go to pool.  Locked.
  */
+static ngx_flag_t
+ngx_http_cache_purge_index_selects(ngx_http_cache_purge_index_node_t *n,
+    ngx_str_t *prefix, ngx_flag_t exact)
+{
+    return exact ? (n != NULL && n->len == prefix->len
+                    && ngx_memcmp(n->key, prefix->data, prefix->len) == 0)
+                 : ngx_http_cache_purge_index_in_range(n, prefix);
+}
+
 static ngx_uint_t
 ngx_http_cache_purge_index_collect(ngx_http_cache_purge_index_sh_t *sh,
-    ngx_str_t *prefix, ngx_http_cache_purge_index_hit_t *after,
+    ngx_str_t *prefix, ngx_flag_t exact,
+    ngx_http_cache_purge_index_hit_t *after,
     ngx_http_cache_purge_index_hit_t *hits, ngx_uint_t max, ngx_pool_t *pool,
     ngx_flag_t *more)
 {
@@ -5403,7 +5430,7 @@ ngx_http_cache_purge_index_collect(ngx_http_cache_purge_index_sh_t *sh,
         n = ngx_http_cache_purge_index_bound(&sh->rbtree, &ik, 0);
     }
 
-    for (i = 0; ngx_http_cache_purge_index_in_range(n, prefix); i++) {
+    for (i = 0; ngx_http_cache_purge_index_selects(n, prefix, exact); i++) {
 
         if (i == max) {
             *more = 1;
@@ -5414,6 +5441,12 @@ ngx_http_cache_purge_index_collect(ngx_http_cache_purge_index_sh_t *sh,
                    ngx_rbtree_next(&sh->rbtree, &n->node);
 
         ngx_memcpy(hits[i].md5, n->md5, NGX_HTTP_CACHE_KEY_LEN);
+
+        if (exact) {
+            hits[i].key = *prefix;
+            n = next;
+            continue;
+        }
 
         /* data NULL: the copy failed.  An empty cache key ("" from an
          * unset variable) is a key like any other, not a failed copy. */
@@ -5584,14 +5617,41 @@ ngx_http_cache_purge_index_respond(ngx_http_request_t *r,
         ngx_http_cache_purge_send_response(r, &status));
 }
 
-/* The unlink op of a request's purge is done */
 static void
-ngx_http_cache_purge_index_purge_done(ngx_http_cache_purge_io_t *io)
+ngx_http_cache_purge_request_delete(ngx_http_cache_purge_request_t *pr,
+    ngx_http_cache_purge_io_done_pt done)
 {
-    ngx_http_cache_purge_request_t  *pr = io->owner;
-    ngx_http_request_t              *r = pr->r;
-    ngx_connection_t                *c = r->connection;
-    ngx_flag_t                       threaded = pr->waiting;
+    ngx_http_request_t  *r = pr->r;
+
+    pr->del.io.done  = done;
+    pr->del.io.owner = pr;
+
+    r->main->blocked++;
+    r->aio = 1;
+    r->write_event_handler = ngx_http_request_empty_handler;
+
+    if (ngx_http_cache_purge_del_start(&pr->del, r->pool, r->connection->log)
+        == NGX_AGAIN)
+    {
+        pr->waiting = 1;
+
+        if (ngx_cache_purge_waiting++ == 0
+            && !ngx_cache_purge_hold_event.timer_set)
+        {
+            ngx_add_timer(&ngx_cache_purge_hold_event, 1000);
+        }
+
+        return;
+    }
+
+    done(&pr->del.io);
+}
+
+static ngx_flag_t
+ngx_http_cache_purge_request_deleted(ngx_http_cache_purge_request_t *pr)
+{
+    ngx_http_request_t  *r = pr->r;
+    ngx_flag_t           threaded = pr->waiting;
 
     r->main->blocked--;
     r->aio = 0;
@@ -5607,6 +5667,20 @@ ngx_http_cache_purge_index_purge_done(ngx_http_cache_purge_io_t *io)
     }
 
     ngx_http_cache_purge_del_finish(&pr->del, r->connection->log);
+
+    return threaded;
+}
+
+/* The unlink op of a request's purge is done */
+static void
+ngx_http_cache_purge_index_purge_done(ngx_http_cache_purge_io_t *io)
+{
+    ngx_http_cache_purge_request_t  *pr = io->owner;
+    ngx_http_request_t              *r = pr->r;
+    ngx_connection_t                *c = r->connection;
+    ngx_flag_t                       threaded;
+
+    threaded = ngx_http_cache_purge_request_deleted(pr);
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "ngx_cache_purge: index purge took %ui entries, "
@@ -5647,7 +5721,6 @@ ngx_http_cache_purge_index_purge(ngx_http_request_t *r,
     ngx_str_t                          prefix;
     ngx_uint_t                         state, n, taken, cap, generation;
     ngx_flag_t                         more;
-    ngx_int_t                          rc;
 
     cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
 
@@ -5725,7 +5798,7 @@ ngx_http_cache_purge_index_purge(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
-    n = ngx_http_cache_purge_index_collect(sh, &prefix, NULL, hits,
+    n = ngx_http_cache_purge_index_collect(sh, &prefix, 0, NULL, hits,
               ngx_min(NGX_CACHE_PURGE_INDEX_TAKE, cmcf->index_sync_limit),
               r->pool, &more);
 
@@ -5762,7 +5835,7 @@ ngx_http_cache_purge_index_purge(ngx_http_request_t *r,
             break;
         }
 
-        n = ngx_http_cache_purge_index_collect(sh, &prefix, &cursor,
+        n = ngx_http_cache_purge_index_collect(sh, &prefix, 0, &cursor,
                   hits + taken,
                   ngx_min(NGX_CACHE_PURGE_INDEX_TAKE,
                           cmcf->index_sync_limit - taken),
@@ -5807,29 +5880,9 @@ ngx_http_cache_purge_index_purge(ngx_http_request_t *r,
     pr->del.generation = generation;
     pr->del.hits       = hits;
     pr->del.n          = taken;
-    pr->del.io.done    = ngx_http_cache_purge_index_purge_done;
-    pr->del.io.owner   = pr;
 
-    /* like nginx's own thread I/O: the request stays until the op is back */
-    r->main->blocked++;
-    r->aio = 1;
-    r->write_event_handler = ngx_http_request_empty_handler;
-
-    rc = ngx_http_cache_purge_del_start(&pr->del, r->pool, r->connection->log);
-
-    if (rc == NGX_AGAIN) {
-        pr->waiting = 1;
-
-        if (ngx_cache_purge_waiting++ == 0
-            && !ngx_cache_purge_hold_event.timer_set)
-        {
-            ngx_add_timer(&ngx_cache_purge_hold_event, 1000);
-        }
-
-        return NGX_DONE;
-    }
-
-    ngx_http_cache_purge_index_purge_done(&pr->del.io);
+    ngx_http_cache_purge_request_delete(pr,
+                                        ngx_http_cache_purge_index_purge_done);
 
     return NGX_DONE;
 }
@@ -5978,7 +6031,7 @@ ngx_http_cache_purge_index_pass(ngx_http_cache_purge_pass_t *pass,
         pass->del.generation = sh->generation;
 
         /* inline the unlinks block the event loop: smaller batches */
-        n = ngx_http_cache_purge_index_collect(sh, prefix,
+        n = ngx_http_cache_purge_index_collect(sh, prefix, 0,
                                                pass->has_cursor
                                                ? &pass->cursor : NULL,
                                                pass->hits,
@@ -9848,6 +9901,141 @@ ngx_http_cache_purge_delete_variants(ngx_http_request_t *r,
     return NGX_OK;
 }
 
+static void
+ngx_http_cache_purge_index_variants_done(ngx_http_cache_purge_io_t *io)
+{
+    ngx_http_cache_purge_request_t  *pr = io->owner;
+    ngx_http_request_t              *r = pr->r;
+    ngx_connection_t                *c = r->connection;
+    ngx_flag_t                       threaded, failed;
+    ngx_uint_t                       i;
+
+    threaded = ngx_http_cache_purge_request_deleted(pr);
+
+    failed = 0;
+
+    for (i = 0; i < pr->del.n; i++) {
+        if (pr->del.hits[i].rc == NGX_CACHE_PURGE_RC_FAILED) {
+            failed = 1;
+        }
+    }
+
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                   "ngx_cache_purge: index has %ui file(s) of the key, "
+                   "deleted %ui", pr->del.n, pr->del.deleted);
+
+    ngx_http_finalize_request(r, failed
+        ? NGX_HTTP_INTERNAL_SERVER_ERROR
+        : ngx_http_cache_purge_exact_status(r, pr->cmcf,
+                                            pr->found || pr->del.deleted));
+
+    if (threaded) {
+        ngx_http_run_posted_requests(c);
+    }
+}
+
+static ngx_int_t
+ngx_http_cache_purge_index_variants(ngx_http_request_t *r,
+    ngx_http_cache_purge_main_conf_t *cmcf, ngx_flag_t found)
+{
+    ngx_http_cache_purge_request_t    *pr;
+    ngx_http_cache_purge_index_t      *ix;
+    ngx_http_cache_purge_index_sh_t   *sh;
+    ngx_http_cache_purge_index_hit_t  *hits, *bigger;
+    ngx_http_file_cache_t             *cache;
+    ngx_str_t                          key;
+    ngx_uint_t                         n, taken, cap, generation;
+    ngx_flag_t                         whole, more;
+    u_char                             buf[NGX_CACHE_PURGE_KEY_MAX_LEN];
+
+    cache = r->cache->file_cache;
+
+    ix = ngx_http_cache_purge_index_of_cache(cmcf, cache);
+    if (ix == NULL) {
+        return NGX_DECLINED;
+    }
+
+    key.len = ngx_http_cache_purge_index_key(r->cache, buf, &whole);
+    if (!whole) {
+        return NGX_DECLINED;
+    }
+
+    key.data = ngx_pnalloc(r->pool, key.len + 1);
+    cap      = NGX_CACHE_PURGE_INDEX_TAKE;
+    hits     = ngx_palloc(r->pool,
+                          cap * sizeof(ngx_http_cache_purge_index_hit_t));
+    if (key.data == NULL || hits == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(key.data, buf, key.len);
+
+    taken      = 0;
+    generation = 0;
+
+    for ( ;; ) {
+        sh = ngx_http_cache_purge_index_lock(ix);
+
+        if (sh == NULL || sh->state != NGX_CACHE_PURGE_INDEX_READY
+            || (taken != 0 && sh->generation != generation))
+        {
+            ngx_http_cache_purge_index_unlock(ix);
+            return NGX_DECLINED;
+        }
+
+        generation = sh->generation;
+
+        n = ngx_http_cache_purge_index_collect(sh, &key, 1,
+                  (taken != 0) ? &hits[taken - 1] : NULL, hits + taken,
+                  cap - taken, r->pool, &more);
+
+        ngx_http_cache_purge_index_unlock(ix);
+
+        taken += n;
+
+        if (!more) {
+            break;
+        }
+
+        bigger = ngx_palloc(r->pool,
+                            2 * cap * sizeof(ngx_http_cache_purge_index_hit_t));
+        if (bigger == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_memcpy(bigger, hits,
+                   taken * sizeof(ngx_http_cache_purge_index_hit_t));
+        hits = bigger;
+        cap *= 2;
+    }
+
+    if (taken == 0) {
+        ngx_http_finalize_request(r,
+            ngx_http_cache_purge_exact_status(r, cmcf, found));
+        return NGX_DONE;
+    }
+
+    pr = ngx_pcalloc(r->pool, sizeof(ngx_http_cache_purge_request_t));
+    if (pr == NULL) {
+        return NGX_ERROR;
+    }
+
+    pr->r              = r;
+    pr->cmcf           = cmcf;
+    pr->found          = found;
+    pr->del.ix         = ix;
+    pr->del.cache      = cache;
+    pr->del.index      = 1;
+    pr->del.generation = generation;
+    pr->del.hits       = hits;
+    pr->del.n          = taken;
+
+    ngx_http_cache_purge_request_delete(pr,
+        ngx_http_cache_purge_index_variants_done);
+
+    return NGX_DONE;
+}
+
 static ngx_int_t
 ngx_http_cache_purge_exact_answer(ngx_http_request_t *r,
     ngx_http_cache_purge_main_conf_t *cmcf, ngx_flag_t found)
@@ -9856,6 +10044,18 @@ ngx_http_cache_purge_exact_answer(ngx_http_request_t *r,
 
     if (cmcf == NULL || !cmcf->vary_aware) {
         return ngx_http_cache_purge_exact_status(r, cmcf, found);
+    }
+
+    switch (ngx_http_cache_purge_index_variants(r, cmcf, found)) {
+
+    case NGX_DONE:
+        return NGX_DONE;
+
+    case NGX_DECLINED:
+        break;
+
+    default:
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
     if (ngx_http_cache_purge_delete_variants(r, r->cache->file_cache,
@@ -9888,8 +10088,10 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
     case NGX_OK:
     case NGX_DECLINED:
         r->write_event_handler = ngx_http_request_empty_handler;
-        ngx_http_finalize_request(r,
-            ngx_http_cache_purge_exact_answer(r, cmcf, rc == NGX_OK));
+        rc = ngx_http_cache_purge_exact_answer(r, cmcf, rc == NGX_OK);
+        if (rc != NGX_DONE) {
+            ngx_http_finalize_request(r, rc);
+        }
         return;
 
 # if (NGX_HAVE_FILE_AIO || NGX_THREADS)

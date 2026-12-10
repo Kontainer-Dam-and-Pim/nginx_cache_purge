@@ -516,21 +516,26 @@ Default: off
 Context: http
 ```
 
-When `on`, an exact-key purge walks the cache directory and removes every file
-that carries the same `KEY:` string. It walks whether or not the purge found
-the file of its own variant: a PURGE without `Accept-Encoding` still removes
-the gzip variant. The purge is `200` if it deleted anything, and `500` if the
-walk could not read the cache or delete a variant.
+When `on`, an exact-key purge removes every file that carries the same `KEY:`
+string, whether or not the purge found the file of its own variant: a PURGE
+without `Accept-Encoding` still removes the gzip variant. The purge is `200`
+if it deleted anything, and `500` if the cache could not be read or a variant
+could not be deleted.
 This covers all `Vary` and `gzip_vary` variants of a cached response, which
-are stored at different filesystem paths but share one logical key. The byte
-immediately after the key string in each file is verified to be `\n`,
-preventing false matches against keys that share only a common prefix.
+are stored at different filesystem paths but share one logical key.
 
-Disabled by default because it adds a full, synchronous cache directory walk
-per exact-key purge (with `cache_purge_index` too). Enable it when `gzip_vary on` or `Vary:` headers cause multiple cache
-files to be created for a single logical entry. Wildcard and `purge_all`
-purges do not need this option — the walk they already perform catches every
-variant regardless.
+With `cache_purge_index` the variants are one lookup in the zone's index,
+which records every variant of a key under that key. Without it, or while the
+index is being built, or for keys longer than the index keeps (511 bytes),
+the purge walks the cache directory synchronously and reads the key of each
+file; the byte after the key must be `\n`, so keys that only share a prefix do
+not match.
+
+Disabled by default because, without `cache_purge_index`, it adds a full
+cache directory walk to every exact-key purge. Enable it when `gzip_vary on`
+or `Vary:` headers cause multiple cache files to be created for a single
+logical entry. Wildcard and `purge_all` purges do not need this option: they
+catch every variant regardless.
 
 ---
 
@@ -572,8 +577,8 @@ wildcard is applied to what is indexed so far and to the rest as the build
 reaches it, and is answered `202`. If the index fills up, a `crit` line is
 logged and wildcards fall back to queued walks until it has been rebuilt.
 
-Exact-key purges always run synchronously and never walk the cache, unless
-`cache_purge_vary_aware on`.
+Exact-key purges never walk the cache, unless `cache_purge_vary_aware on`
+without a ready `cache_purge_index`.
 
 ---
 
@@ -975,8 +980,8 @@ OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - Without `cache_purge_thread_pool`, background walks and index builds do
   their disk I/O on the event loop, in slices of `cache_purge_walk_budget`.
-- Exact-key purges are always synchronous, and `cache_purge_vary_aware` adds
-  a synchronous directory walk to each one.
+- Without `cache_purge_index`, `cache_purge_vary_aware` adds a synchronous
+  directory walk to each exact-key purge.
 - The module reads nginx's private proxy/fastcgi/scgi/uwsgi configuration
   structs through copies of their declarations. CI compares each copy with
   the layout of every nginx release it tests, so a release that changes one

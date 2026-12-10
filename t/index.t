@@ -166,3 +166,68 @@ GET /health
 --- error_code eval
 [200, 200, 200, 200, 200, 200, 200]
 --- wait: 0.5
+
+=== TEST 9: a vary-aware purge deletes every variant through the index
+--- http_config eval
+"    proxy_cache_path " . $::tmp . "/cache_vary levels=1:2 keys_zone=vary_zone:10m inactive=60m;
+    cache_purge_background_queue  on;
+    cache_purge_throttle_ms       10ms;
+    cache_purge_index             4m;
+    cache_purge_vary_aware        on;
+    upstream backend {
+        server 127.0.0.1:" . Test::Nginx::Util::server_port() . ";
+    }
+"
+--- config
+    location /cache {
+        proxy_pass http://backend/origin;
+        proxy_cache vary_zone;
+        proxy_cache_key "$uri";
+        proxy_cache_valid 200 1h;
+        proxy_cache_purge PURGE from 127.0.0.1;
+        add_header X-Cache $upstream_cache_status;
+    }
+    location /origin {
+        add_header Vary Accept-Encoding;
+        return 200 "ok";
+    }
+--- request eval
+["GET /cache/v", "GET /cache/v", "GET /cache/v", "GET /cache/v", "PURGE /cache/v", "GET /cache/v", "GET /cache/v", "PURGE /cache/v"]
+--- more_headers eval
+["Accept-Encoding: gzip", "Accept-Encoding: br", "Accept-Encoding: gzip", "Accept-Encoding: br", "", "Accept-Encoding: gzip", "Accept-Encoding: br", ""]
+--- response_headers_like eval
+["X-Cache: MISS", "X-Cache: MISS", "X-Cache: HIT", "X-Cache: HIT", "", "X-Cache: MISS", "X-Cache: MISS", ""]
+--- error_code eval
+[200, 200, 200, 200, 200, 200, 200, 200]
+--- wait: 0.5
+
+=== TEST 10: a vary-aware purge of a key the index does not hold answers not-found
+--- http_config eval
+"    proxy_cache_path " . $::tmp . "/cache_vary_none levels=1:2 keys_zone=vary_none:10m inactive=60m;
+    cache_purge_background_queue  on;
+    cache_purge_throttle_ms       10ms;
+    cache_purge_index             4m;
+    cache_purge_vary_aware        on;
+    upstream backend {
+        server 127.0.0.1:" . Test::Nginx::Util::server_port() . ";
+    }
+"
+--- config
+    location /cache {
+        proxy_pass http://backend/origin;
+        proxy_cache vary_none;
+        proxy_cache_key "$uri";
+        proxy_cache_valid 200 1h;
+        proxy_cache_purge PURGE from 127.0.0.1;
+    }
+    location /origin {
+        add_header Vary Accept-Encoding;
+        return 200 "ok";
+    }
+--- request eval
+["GET /cache/other", "PURGE /cache/v", "PURGE /cache/vv"]
+--- more_headers eval
+["Accept-Encoding: gzip", "", ""]
+--- error_code eval
+[200, 412, 412]
+--- wait: 0.5
