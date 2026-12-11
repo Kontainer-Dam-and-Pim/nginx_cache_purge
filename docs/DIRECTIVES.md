@@ -301,7 +301,7 @@ Keeps the key of every cached file in shared memory, one index per cache zone, s
 `<size>` is the total. `<zone>=<size>` sets the share of one `keys_zone`, and the rest is divided among the other cache zones in proportion to their `keys_zone` sizes. Every share must be at least eight pages. An entry takes about 60 bytes plus its key, rounded up to a power of two; keys longer than 511 bytes are stored truncated.
 
 - A key is recorded when an upstream response is about to be stored, for subrequests too, under both file names a `Vary` response may use.
-- After a start the index is built from the files on disk by a task in the purge queue, in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset) if NGINX has threads. A reload keeps the index. Until it is built, purges walk the directory as they do without it.
+- After a start the index is built from the files on disk by a task in the purge queue. If NGINX has threads, it runs as up to 16 tasks at once in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset), each reading the first-level directories it claims. A reload keeps the index. Until it is built, purges walk the directory as they do without it.
 - Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX and are not purged through the index.
 - An index that runs out of memory logs a `crit` message, and purges of that cache walk the directory. After `cache_purge_index_reconcile` it is emptied and built again from the disk. A response stored in the meantime is recorded when its request ends.
 - Entries of files that NGINX has evicted or purged are dropped by reconciliation, see `cache_purge_index_reconcile`.

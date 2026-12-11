@@ -23,6 +23,7 @@
 #define NGX_CACHE_PURGE_KEY_MAX_LEN          512
 #define NGX_CACHE_PURGE_INDEX_KEY_MAX        (NGX_CACHE_PURGE_KEY_MAX_LEN - 1)
 #define NGX_CACHE_PURGE_INDEX_SYNC_LIMIT     1024
+#define NGX_CACHE_PURGE_BUCKETS              16
 #define NGX_CACHE_PURGE_ENTRY_KEY_MAX        8192
 #define NGX_CACHE_PURGE_STATUS_BODY_MAX      8192
 
@@ -326,6 +327,7 @@ typedef struct {
     ngx_http_cache_purge_namespace_t   *namespace;
     ngx_http_cache_purge_index_t       *index;
     ngx_uint_t                          index_generation;
+    ngx_uint_t                          bucket;
     ngx_int_t                       (*visit)(void *ctx, ngx_str_t *path);
     /* Exact Vary matching also invalidates native cache nodes. */
     ngx_http_file_cache_t  *cache;
@@ -375,6 +377,15 @@ typedef struct {
     ngx_http_cache_purge_path_t     *path;
 } ngx_http_cache_purge_request_t;
 
+# if (NGX_THREADS && !NGX_WIN32)
+typedef struct {
+    ngx_http_cache_purge_walk_ctx_t      ctx;
+    ngx_http_cache_purge_cursor_t        cursor;
+    ngx_thread_task_t                   *task;
+    ngx_uint_t                           scan_errors;
+} ngx_http_cache_purge_shard_t;
+# endif
+
 typedef struct {
     ngx_event_t                         event;
     ngx_http_cache_purge_main_conf_t    *conf;
@@ -387,6 +398,10 @@ typedef struct {
     ngx_thread_pool_t                  *pool;
     ngx_thread_task_t                  *task;
     ngx_atomic_t                        finished;
+    ngx_http_cache_purge_shard_t       *shards;
+    ngx_atomic_t                        bucket;
+    ngx_atomic_t                        shards_active;
+    ngx_uint_t                          shards_running;
 # endif
 } ngx_http_cache_purge_work_t;
 
@@ -504,6 +519,10 @@ void
 ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf);
 void
 ngx_http_cache_purge_index_sweep_close(ngx_http_cache_purge_index_cursor_t *ic);
+ngx_uint_t
+ngx_http_cache_purge_bucket(u_char *name, size_t len);
+void
+ngx_http_cache_purge_cursor_free(ngx_http_cache_purge_cursor_t *cursor);
 ngx_uint_t
 ngx_http_cache_purge_is_cache_file(ngx_str_t *path);
 ngx_uint_t
