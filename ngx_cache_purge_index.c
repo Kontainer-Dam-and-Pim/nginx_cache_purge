@@ -43,6 +43,9 @@ typedef struct {
     time_t                              retry_at;
     time_t                              reconcile_at;
     ngx_uint_t                          dropped;
+    ngx_uint_t                          pass_dropped;
+    ngx_uint_t                          builds;
+    ngx_uint_t                          resets;
     ngx_http_cache_purge_index_entry_t  reconciled;
     unsigned                            reconciling:1;
 } ngx_http_cache_purge_index_sh_t;
@@ -1228,6 +1231,7 @@ ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
         sh->state = complete ? NGX_CACHE_PURGE_INDEX_READY
                              : NGX_CACHE_PURGE_INDEX_EMPTY;
         if (complete) {
+            sh->builds++;
             ngx_log_error(NGX_LOG_NOTICE, ctx->log, 0,
                           "ngx_cache_purge: key index of cache \"%V\" "
                           "built with %ui entries",
@@ -1269,7 +1273,7 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
 
     } else if (now >= sh->reconcile_at) {
         sh->reconciling = 1;
-        sh->dropped = 0;
+        sh->pass_dropped = 0;
         n = ngx_http_cache_purge_index_first(sh);
 
     } else {
@@ -1287,6 +1291,7 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
 
         if (ngx_http_cache_purge_index_evicted(cache, n->md5)) {
             ngx_http_cache_purge_index_remove(ix, sh, n);
+            sh->pass_dropped++;
             sh->dropped++;
         }
 
@@ -1299,7 +1304,7 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
     if (n == NULL) {
         sh->reconciling = 0;
         sh->reconcile_at = now + ix->reconcile;
-        dropped = sh->dropped;
+        dropped = sh->pass_dropped;
     }
 
     ngx_http_cache_purge_index_unlock(ix);
@@ -1325,6 +1330,7 @@ ngx_http_cache_purge_index_reset(ngx_http_cache_purge_index_t *ix,
     {
         sh->state = NGX_CACHE_PURGE_INDEX_RESETTING;
         sh->generation++;
+        sh->resets++;
         sh->reconciling = 0;
     }
 
@@ -1370,6 +1376,45 @@ ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
                                                    &build, &cmcf->index_pool);
         }
     }
+}
+
+
+ngx_int_t
+ngx_http_cache_purge_index_view(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_str_t *root, ngx_http_cache_purge_index_view_t *view)
+{
+    static ngx_str_t  states[] = {
+        ngx_string("empty"),
+        ngx_string("building"),
+        ngx_string("ready"),
+        ngx_string("full"),
+        ngx_string("resetting")
+    };
+
+    ngx_http_cache_purge_index_sh_t  *sh;
+    ngx_http_cache_purge_index_t     *ix;
+    ngx_slab_pool_t                  *shpool;
+
+    ix = ngx_http_cache_purge_index_of_root(cmcf, root);
+    if (ix == NULL) {
+        return NGX_DECLINED;
+    }
+
+    shpool = ngx_http_cache_purge_index_pool(ix);
+    sh = ngx_http_cache_purge_index_lock(ix);
+
+    view->state = states[sh->state];
+    view->entries = sh->entries;
+    view->generation = sh->generation;
+    view->builds = sh->builds;
+    view->resets = sh->resets;
+    view->dropped = sh->dropped;
+    view->size = ix->zone->shm.size;
+    view->free = shpool->pfree << ngx_pagesize_shift;
+
+    ngx_http_cache_purge_index_unlock(ix);
+
+    return NGX_OK;
 }
 
 
