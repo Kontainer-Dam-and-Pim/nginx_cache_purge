@@ -13,9 +13,10 @@ REPEAT = int(os.environ.get("BENCH_REPEAT", "3"))
 GROUP = 10
 PORT = 8080
 ROOT = "/bench"
-BINARY = {v: f"/opt/{v}/sbin/nginx" for v in ("walk", "index", "master")}
+BINARY = {v: f"/opt/{v}/sbin/nginx"
+          for v in ("walk", "index", "master", "develop")}
 KEEP = ("openat", "getdents64", "read", "pread64", "newfstatat", "fstat",
-        "close", "unlink", "unlinkat", "lseek")
+        "close", "unlink", "unlinkat", "lseek", "futex", "sched_yield")
 
 COMMON = """
 worker_processes 1;
@@ -59,17 +60,21 @@ STATUS = {
     "walk": "cache_purge_queue_status {cache};",
     "index": "cache_purge_queue_status {cache};",
     "master": "cache_purge_status;",
+    "develop": "cache_purge_status;",
 }
 INDEX = {"walk": "", "index": "cache_purge_index 64m;",
-         "master": "cache_purge_index 64m;", "index-off": ""}
+         "master": "cache_purge_index 64m;", "index-off": "",
+         "develop": "cache_purge_index 64m;"}
 BINARY["index-off"] = BINARY["index"]
 STATUS["index-off"] = STATUS["index"]
 
 
 class Server:
     def __init__(self, variant, name, cache, http="", location="",
-                 key="$uri"):
+                 key="$uri", traced=None):
         self.variant = variant
+        self.traced = traced
+        self.tracer = None
         self.binary = BINARY[variant]
         self.root = f"{ROOT}/{name}"
         self.cache = cache
@@ -82,8 +87,13 @@ class Server:
                 status=STATUS[variant].format(cache=cache)))
 
     def __enter__(self):
-        subprocess.run([self.binary, "-p", self.root, "-c", self.conf],
-                       check=True)
+        command = [self.binary, "-p", self.root, "-c", self.conf]
+        if self.traced:
+            self.tracer = subprocess.Popen(
+                ["strace", "-c", "-f", "-o", self.traced, *command],
+                stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(command, check=True)
         wait(lambda: probe("/origin"), f"{self.variant} start", 10)
         return self
 
@@ -92,6 +102,8 @@ class Server:
                         "-s", "stop"], check=True)
         pidfile = f"{self.root}/nginx.pid"
         wait(lambda: not os.path.exists(pidfile), f"{self.variant} stop", 30)
+        if self.tracer is not None and self.tracer.wait(60) != 0:
+            raise RuntimeError(f"{self.variant}: strace failed")
 
     def status(self):
         _, body = request("GET", "/status")
@@ -99,7 +111,7 @@ class Server:
 
     def idle(self):
         s = self.status()
-        if self.variant == "master":
+        if self.variant in ("master", "develop"):
             q = s["queue"]
             return q["size"] == 0 and q["in_progress"] == 0 \
                 and q["backing_off"] == 0
@@ -108,7 +120,7 @@ class Server:
 
     def ready(self):
         s = self.status()
-        if self.variant == "master":
+        if self.variant in ("master", "develop"):
             return all(i["state"] == "ready" for i in s["indexes"])
         if self.variant == "index":
             return s["cache"]["index"]["state"] == "ready"
@@ -190,6 +202,10 @@ def strace(server, method, uri):
     wait(server.idle, "background work")
     tracer.send_signal(signal.SIGINT)
     tracer.wait()
+    return status, counts(out)
+
+
+def counts(out):
     calls, total = {}, 0
     with open(out) as f:
         for line in f:
@@ -199,8 +215,7 @@ def strace(server, method, uri):
                 calls[parts[-1]] = int(parts[3])
             elif parts and parts[-1] == "total":
                 total = int(parts[3])
-    return status, {"total": total,
-                    **{k: calls[k] for k in KEEP if k in calls}}
+    return {"total": total, **{k: calls[k] for k in KEEP if k in calls}}
 
 
 def timed(server, method, uri):
@@ -251,6 +266,14 @@ def build_time(base, variant):
     return round(statistics.median(times), 1)
 
 
+def build_syscalls(base, variant):
+    cache = copy(base, f"cache-{variant}")
+    out = f"{ROOT}/{variant}-build-strace.txt"
+    with Server(variant, f"{variant}-build", cache, traced=out) as server:
+        wait(server.ready, f"{variant} index build")
+    return counts(out)
+
+
 def generation(variant):
     state = f"{ROOT}/ns-{variant}"
     os.makedirs(state, exist_ok=True)
@@ -276,9 +299,10 @@ def main():
     shutil.rmtree(ROOT, ignore_errors=True)
     os.makedirs(ROOT)
     fills = {}
-    rates = {v: [] for v in ("walk", "index-off", "index", "master")}
-    for run in range(REPEAT):
-        for variant in rates:
+    rates = {v: [] for v in ("walk", "index-off", "index", "master", "develop")}
+    only = os.environ.get("BENCH_ONLY")
+    for run in range(1 if only == "build" else REPEAT):
+        for variant in ("walk",) if only == "build" else rates:
             cache = f"{ROOT}/base-{variant}"
             shutil.rmtree(cache, ignore_errors=True)
             with Server(variant, f"fill-{variant}", cache) as server:
@@ -286,8 +310,16 @@ def main():
                 rates[variant].append(fill())
             if files(cache) != N:
                 raise RuntimeError(f"{variant} fill did not store every response")
+    if only == "build":
+        base = f"{ROOT}/base-walk"
+        json.dump({v: {"ms": build_time(base, v),
+                       "syscalls": build_syscalls(base, v)}
+                   for v in ("index", "master", "develop")},
+                  sys.stdout, indent=2)
+        print()
+        return
     fills = {v: round(statistics.median(r)) for v, r in rates.items()}
-    if os.environ.get("BENCH_ONLY") == "fill":
+    if only == "fill":
         json.dump({"files": N, "repeat": REPEAT, "fill_per_s": rates}, sys.stdout)
         print()
         return
@@ -297,12 +329,15 @@ def main():
         "files": N,
         "repeat": REPEAT,
         "fill_per_s": fills,
-        "index_build_ms": {v: build_time(base, v) for v in ("index", "master")},
-        "wildcard_10": scenario(base, ("walk", "index", "master"),
+        "index_build_ms": {v: build_time(base, v)
+                           for v in ("index", "master", "develop")},
+        "index_build_syscalls": {v: build_syscalls(base, v)
+                                 for v in ("index", "master", "develop")},
+        "wildcard_10": scenario(base, ("walk", "index", "master", "develop"),
                                 "PURGE", "/w/123/*", N - GROUP),
-        "purge_all": scenario(base, ("walk", "index", "master"),
+        "purge_all": scenario(base, ("walk", "index", "master", "develop"),
                               "PURGE", "/all", 0),
-        "exact_vary_aware": scenario(base, ("walk", "index", "master"),
+        "exact_vary_aware": scenario(base, ("walk", "index", "master", "develop"),
                                      "PURGE", "/w/123/1230.jpg", N - 1,
                                      http=vary),
         "generation_exact": {v: generation(v) for v in ("walk", "index")},

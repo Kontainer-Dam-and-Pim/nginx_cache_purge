@@ -7,12 +7,13 @@ nginx_version=${NGINX_VERSION:-1.31.11}
 walk_ref=${WALK_REF:-ef371c3}
 index_ref=${INDEX_REF:-refs/heads/upstream}
 master_ref=${MASTER_REF:-refs/heads/master}
+develop_ref=${DEVELOP_REF:-refs/heads/develop}
 base=ngx-cache-purge-test:${nginx_version}-24.04
 image=ngx-purge-bench-index:${nginx_version}
 
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
-for pair in "walk:$walk_ref" "index:$index_ref" "master:$master_ref"; do
+for pair in "walk:$walk_ref" "index:$index_ref" "master:$master_ref" "develop:$develop_ref"; do
     mkdir -p "$context/modules/${pair%%:*}"
     git -C "$repo" archive --format=tar "${pair#*:}" \
         | tar -x -C "$context/modules/${pair%%:*}"
