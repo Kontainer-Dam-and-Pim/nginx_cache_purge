@@ -7,7 +7,7 @@ RUN apt-get update \
 
 COPY modules /modules
 
-RUN set -e; for variant in walk index master; do \
+RUN set -e; for variant in walk index master develop; do \
         cp -a /opt/nginx /tmp/nginx-$variant; \
         cd /tmp/nginx-$variant; \
         rm -rf objs Makefile; \
