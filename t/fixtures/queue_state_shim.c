@@ -84,6 +84,12 @@ ngx_int_t ngx_http_cache_purge_generation_invalidate(
     return NGX_OK;
 }
 
+static ngx_int_t ngx_http_cache_purge_index_build_begin(
+    ngx_http_cache_purge_walk_ctx_t *ctx)
+{ (void) ctx; assert(!locked); return NGX_DECLINED; }
+static void ngx_http_cache_purge_index_build_end(
+    ngx_http_cache_purge_walk_ctx_t *ctx, ngx_flag_t complete)
+{ (void) ctx; (void) complete; assert(!locked); }
 static void ngx_http_cache_purge_walk_init(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *root,
     ngx_http_cache_purge_protection_t *protection, ngx_array_t *paths,
@@ -126,6 +132,9 @@ static ngx_uint_t ngx_http_cache_purge_process_alive(ngx_pid_t pid)
 { assert(locked); return !dead_owner && pid != dead_pid; }
 static void ngx_http_cache_purge_walk_close(ngx_http_cache_purge_cursor_t *cursor)
 { cursor->top = NULL; }
+static void ngx_http_cache_purge_index_sweep_close(
+    ngx_http_cache_purge_index_cursor_t *ic)
+{ ic->ix = NULL; }
 #if (NGX_THREADS)
 static ngx_thread_pool_t *test_pool_get(ngx_cycle_t *cycle, ngx_str_t *name)
 { (void) cycle; assert(name->len == 7); return ngx_cache_purge_work.pool; }

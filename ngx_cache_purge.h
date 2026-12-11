@@ -21,6 +21,8 @@
  */
 #define NGX_CACHE_PURGE_THROTTLE_MS_DEFAULT  10  /* milliseconds */
 #define NGX_CACHE_PURGE_KEY_MAX_LEN          512
+#define NGX_CACHE_PURGE_INDEX_KEY_MAX        (NGX_CACHE_PURGE_KEY_MAX_LEN - 1)
+#define NGX_CACHE_PURGE_INDEX_SYNC_LIMIT     1024
 #define NGX_CACHE_PURGE_ENTRY_KEY_MAX        8192
 #define NGX_CACHE_PURGE_STATUS_BODY_MAX      8192
 
@@ -78,6 +80,7 @@ typedef struct ngx_http_cache_purge_main_conf_s
 typedef struct ngx_http_cache_purge_path_s       ngx_http_cache_purge_path_t;
 typedef struct ngx_http_cache_purge_protection_s
     ngx_http_cache_purge_protection_t;
+typedef struct ngx_http_cache_purge_index_s      ngx_http_cache_purge_index_t;
 
 
 /* One wire contract for every module-owned administrative response. */
@@ -244,6 +247,11 @@ struct ngx_http_cache_purge_main_conf_s {
     ngx_array_t                         namespaces;
     ngx_array_t                        *paths;
     ngx_http_cache_purge_protection_t  *protection;
+    size_t                              index_size;
+    ngx_uint_t                          index_sync_limit;
+    ngx_array_t                         index_sizes;
+    ngx_array_t                         indexes;
+    ngx_str_t                           index_pool;
 };
 
 typedef struct {
@@ -315,7 +323,9 @@ typedef struct {
     ngx_log_t                          *log;
     ngx_dir_t                          *parent_dir;
     ngx_http_cache_purge_namespace_t   *namespace;
-    void                            (*visit)(void *ctx, ngx_str_t *path);
+    ngx_http_cache_purge_index_t       *index;
+    ngx_uint_t                          index_generation;
+    ngx_int_t                       (*visit)(void *ctx, ngx_str_t *path);
     /* Exact Vary matching also invalidates native cache nodes. */
     ngx_http_file_cache_t  *cache;
 } ngx_http_cache_purge_walk_ctx_t;
@@ -329,10 +339,30 @@ struct ngx_http_cache_purge_dir_s {
 };
 
 typedef struct {
+    size_t  len;
+    u_char  md5[NGX_HTTP_CACHE_KEY_LEN];
+    u_char  key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
+} ngx_http_cache_purge_index_entry_t;
+
+typedef struct {
+    ngx_http_cache_purge_index_t        *ix;
+    ngx_uint_t                           generation;
+    ngx_uint_t                           mode;
+    ngx_str_t                            selector;
+    ngx_http_cache_purge_index_entry_t   last;
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    ngx_fd_t                             root;
+    ngx_fd_t                             level[256];
+#endif
+    unsigned                             positioned:1;
+} ngx_http_cache_purge_index_cursor_t;
+
+typedef struct {
     ngx_http_cache_purge_walk_ctx_t  *ctx;
     ngx_http_cache_purge_dir_t       *top;
     ngx_str_t                        path;
     size_t                           allocated;
+    ngx_http_cache_purge_index_cursor_t  index;
     unsigned                         started:1;
     unsigned                         complete:1;
 } ngx_http_cache_purge_cursor_t;
@@ -450,6 +480,29 @@ ngx_http_cache_purge_traffic_class_commit(ngx_http_cache_purge_main_conf_t *cmcf
     ngx_log_t *log);
 ngx_int_t
 ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle);
+void
+ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
+    ngx_flag_t complete);
+ngx_int_t
+ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_walk_ctx_t *ctx);
+char *
+ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+ngx_int_t
+ngx_http_cache_purge_index_init(ngx_conf_t *cf,
+    ngx_http_cache_purge_main_conf_t *cmcf);
+ngx_int_t
+ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
+    ngx_uint_t limit);
+ngx_int_t
+ngx_http_cache_purge_index_sweep(ngx_http_cache_purge_cursor_t *cursor,
+    ngx_uint_t limit, ngx_msec_t slice);
+void
+ngx_http_cache_purge_index_sweep_begin(ngx_http_cache_purge_cursor_t *cursor);
+void
+ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf);
+void
+ngx_http_cache_purge_index_sweep_close(ngx_http_cache_purge_index_cursor_t *ic);
 ngx_uint_t
 ngx_http_cache_purge_is_cache_file(ngx_str_t *path);
 ngx_uint_t
@@ -477,6 +530,9 @@ ngx_http_cache_purge_queue_item_link(ngx_http_cache_purge_queue_t *queue,
     ngx_http_cache_purge_queue_item_t *item);
 ngx_int_t
 ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r);
+ngx_int_t
+ngx_http_cache_purge_queue_task(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_str_t *name, ngx_str_t *lookup, ngx_str_t *pool_name);
 ssize_t
 ngx_http_cache_purge_read_key(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path, size_t len);

@@ -66,11 +66,18 @@ ngx_http_file_cache_purge(ngx_http_request_t *r);
 static ngx_int_t
 ngx_http_cache_purge_walk_reply(ngx_http_request_t *r,
     ngx_http_cache_purge_walk_ctx_t *ctx, ngx_int_t rc);
-ngx_int_t
-ngx_http_cache_purge_all(ngx_http_request_t *r, ngx_http_file_cache_t *cache);
-ngx_int_t
-ngx_http_cache_purge_partial(ngx_http_request_t *r,
-    ngx_http_file_cache_t *cache);
+#if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+static void
+ngx_http_cache_purge_bulk_init(ngx_http_request_t *r,
+    ngx_http_file_cache_t *cache, ngx_flag_t purge_all,
+    ngx_http_cache_purge_walk_ctx_t *ctx);
+static ngx_int_t
+ngx_http_cache_purge_bulk(ngx_http_request_t *r, ngx_http_file_cache_t *cache,
+    ngx_flag_t purge_all);
+static ngx_int_t
+ngx_http_cache_purge_bulk_indexed(ngx_http_request_t *r,
+    ngx_http_file_cache_t *cache, ngx_flag_t purge_all);
+#endif
 ngx_int_t
 ngx_http_cache_purge_is_partial(ngx_http_request_t *r);
 
@@ -170,6 +177,7 @@ ngx_http_cache_purge_dispatch(ngx_http_request_t *r)
     ngx_http_file_cache_t *cache;
     ngx_str_t *key;
     ngx_int_t rc;
+    ngx_flag_t bulk;
     size_t len;
 
     cache = r->cache->file_cache;
@@ -194,10 +202,14 @@ ngx_http_cache_purge_dispatch(ngx_http_request_t *r)
         return ngx_http_cache_refresh_start(r);
     }
 # endif
-    if (conf->namespace != NULL
-        || (cmcf->background_purge
-            && (conf->conf->purge_all || ngx_http_cache_purge_is_partial(r))))
-    {
+    bulk = conf->conf->purge_all || ngx_http_cache_purge_is_partial(r);
+    if (bulk && conf->namespace == NULL && cmcf->background_purge) {
+        rc = ngx_http_cache_purge_bulk_indexed(r, cache, conf->conf->purge_all);
+        if (rc != NGX_DECLINED) {
+            return rc;
+        }
+    }
+    if (conf->namespace != NULL || (cmcf->background_purge && bulk)) {
         rc = ngx_http_cache_purge_enqueue(r, cache, key, conf->conf->purge_all, NULL);
         if (rc == NGX_OK) {
             return ngx_http_cache_purge_reply(r, conf->namespace != NULL
@@ -210,11 +222,8 @@ ngx_http_cache_purge_dispatch(ngx_http_request_t *r)
                : ngx_http_cache_purge_reply(r, rc == NGX_DECLINED
                    ? NGX_PURGE_RESULT_INVALID_SELECTOR : NGX_PURGE_RESULT_INTERNAL_ERROR);
     }
-    if (conf->conf->purge_all) {
-        return ngx_http_cache_purge_all(r, cache);
-    }
-    if (ngx_http_cache_purge_is_partial(r)) {
-        return ngx_http_cache_purge_partial(r, cache);
+    if (bulk) {
+        return ngx_http_cache_purge_bulk(r, cache, conf->conf->purge_all);
     }
     r->main->count++;
     ngx_http_cache_purge_handler(r);
@@ -610,38 +619,71 @@ ngx_http_cache_purge_walk_reply(ngx_http_request_t *r,
 
 /* -- bulk walk helpers -------------------------------------------------- */
 
-ngx_int_t
-ngx_http_cache_purge_all(ngx_http_request_t *r, ngx_http_file_cache_t *cache)
+#if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+static void
+ngx_http_cache_purge_bulk_init(ngx_http_request_t *r,
+    ngx_http_file_cache_t *cache, ngx_flag_t purge_all,
+    ngx_http_cache_purge_walk_ctx_t *ctx)
 {
     ngx_http_cache_purge_main_conf_t *cmcf;
-    ngx_http_cache_purge_walk_ctx_t ctx;
-    ngx_int_t rc;
-
-    cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
-    ngx_http_cache_purge_walk_init(&ctx, &cache->path->name,
-                                   cmcf->protection, cmcf->paths, ngx_cycle->log);
-    rc = ngx_http_cache_purge_walk(&ctx);
-    return ngx_http_cache_purge_walk_reply(r, &ctx, rc);
-}
-
-
-ngx_int_t
-ngx_http_cache_purge_partial(ngx_http_request_t *r, ngx_http_file_cache_t *cache)
-{
-    ngx_http_cache_purge_main_conf_t *cmcf;
-    ngx_http_cache_purge_walk_ctx_t ctx;
     ngx_str_t *key;
+
+    cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+    ngx_http_cache_purge_walk_init(ctx, &cache->path->name,
+                                   cmcf->protection, cmcf->paths, ngx_cycle->log);
+    if (!purge_all) {
+        key = r->cache->keys.elts;
+        ctx->key_partial = key[0].data;
+        ctx->key_len = key[0].len - 1;
+    }
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_bulk(ngx_http_request_t *r, ngx_http_file_cache_t *cache,
+    ngx_flag_t purge_all)
+{
+    ngx_http_cache_purge_walk_ctx_t ctx;
     ngx_int_t rc;
 
-    key = r->cache->keys.elts;
-    cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
-    ngx_http_cache_purge_walk_init(&ctx, &cache->path->name,
-                                   cmcf->protection, cmcf->paths, ngx_cycle->log);
-    ctx.key_partial = key[0].data;
-    ctx.key_len = key[0].len - 1;
+    ngx_http_cache_purge_bulk_init(r, cache, purge_all, &ctx);
     rc = ngx_http_cache_purge_walk(&ctx);
     return ngx_http_cache_purge_walk_reply(r, &ctx, rc);
 }
+
+
+static ngx_int_t
+ngx_http_cache_purge_bulk_indexed(ngx_http_request_t *r,
+    ngx_http_file_cache_t *cache, ngx_flag_t purge_all)
+{
+    ngx_http_cache_purge_main_conf_t *cmcf;
+    ngx_http_cache_purge_walk_ctx_t ctx;
+    ngx_http_cache_purge_cursor_t cursor;
+    ngx_int_t rc;
+
+    cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+    if (cmcf->index_sync_limit == 0) {
+        return NGX_DECLINED;
+    }
+
+    ngx_http_cache_purge_bulk_init(r, cache, purge_all, &ctx);
+    ngx_memzero(&cursor, sizeof(ngx_http_cache_purge_cursor_t));
+    cursor.ctx = &ctx;
+    ngx_http_cache_purge_index_sweep_begin(&cursor);
+    if (cursor.index.ix == NULL) {
+        return NGX_DECLINED;
+    }
+
+    rc = ngx_http_cache_purge_index_sweep(&cursor, cmcf->index_sync_limit, 0);
+    if (rc == NGX_AGAIN) {
+        ngx_http_cache_purge_index_sweep_close(&cursor.index);
+        return NGX_DECLINED;
+    }
+
+    return rc == NGX_DECLINED ? NGX_DECLINED
+                              : ngx_http_cache_purge_walk_reply(r, &ctx, rc);
+}
+#endif
 
 
 ngx_int_t

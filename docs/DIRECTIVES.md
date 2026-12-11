@@ -72,7 +72,7 @@ Default: off
 Context: http
 ```
 
-Enables deferred wildcard and `purge_all` processing. A request returns `202 Accepted` after enqueueing or coalescing with an identical pending or running task. Exact-key purges are unaffected.
+Enables deferred wildcard and `purge_all` processing. A request returns `202 Accepted` after enqueueing or coalescing with an identical pending or running task. Exact-key purges are unaffected. With a built `cache_purge_index`, a purge that matches at most `cache_purge_index_sync_limit` files is completed before the answer instead.
 
 This switch controls legacy wildcard/all behavior. A `cache_purge_key` binding always uses deferred physical cleanup and logical `200` responses, even when this switch is off.
 
@@ -287,6 +287,35 @@ When `on`, a successful exact-key purge walks the cache directory after deleting
 Disabled by default because each exact purge adds a full directory walk. Enable it for multiple `Vary`/`gzip_vary` representations. The walk also runs when the primary entry is already absent. Wildcard and `purge_all` already cover variants. Exact Vary keys are case-sensitive and limited to 511 bytes; longer keys return `400 invalid_selector` before any deletion.
 
 Generation invalidation covers every representation of the logical key without this option.
+
+## `cache_purge_index`
+
+```
+Syntax:  cache_purge_index <size> [<zone>=<size> ...];
+Default: -
+Context: http
+```
+
+Keeps the key of every cached file in shared memory, one index per cache zone, so that a wildcard or `purge_all` purge looks up the matching keys and deletes those files instead of walking the cache directory. Its cost follows the number of files it matches, not the size of the cache.
+
+`<size>` is the total. `<zone>=<size>` sets the share of one `keys_zone`, and the rest is divided among the other cache zones in proportion to their `keys_zone` sizes. Every share must be at least eight pages. An entry takes about 60 bytes plus its key, rounded up to a power of two; keys longer than 511 bytes are stored truncated.
+
+- A key is recorded when an upstream response is about to be stored, for subrequests too, under both file names a `Vary` response may use.
+- After a start the index is built from the files on disk by a task in the purge queue, in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset) if NGINX has threads. A reload keeps the index. Until it is built, purges walk the directory as they do without it.
+- Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX and are not purged through the index.
+- An index that runs out of memory logs a `crit` message, and purges of that cache walk the directory again.
+
+Wildcards match case-insensitively, as in the walk. The directive creates the purge queue zone, so `cache_purge_queue_size` applies to the build task.
+
+## `cache_purge_index_sync_limit`
+
+```
+Syntax:  cache_purge_index_sync_limit <number>;
+Default: 1024
+Context: http
+```
+
+With `cache_purge_background_queue on`, a wildcard or `purge_all` purge served by a built key index deletes up to this many matching files in the request, on the event loop, and is answered as without the queue, `200` with the result. A purge that matches more is queued after those deletions and answered `202`, as is any purge while the index is not built. `0` queues every purge.
 
 ## `cache_purge_namespace`
 

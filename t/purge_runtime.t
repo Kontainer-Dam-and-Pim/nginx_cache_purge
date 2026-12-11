@@ -117,6 +117,9 @@ sub config {
         sprintf "\ncache_purge_namespace %s%02d 128k %s/purge-state;", 'n' x 30, $_, $s->{root}
     } 1 .. $s->{extra_namespaces} if $s->{strict} && $s->{extra_namespaces};
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
+    my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
+    $index .= " cache_purge_index_sync_limit $s->{sync_limit};"
+        if defined $s->{sync_limit};
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
             cache_purge_response_type none;
@@ -220,6 +223,7 @@ http {
     cache_purge_batch_size $s->{batch};
     cache_purge_throttle_ms $s->{throttle};
     cache_purge_vary_aware on;
+    $index
     $response
     $legacy
     server {
@@ -607,6 +611,9 @@ sub stop_server {
         @severe = grep {
             !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache}\E" failed \(\d+: Not a directory\)/
         } @severe;
+    }
+    if ($s->{index_full}) {
+        @severe = grep { !/\[crit\].*ngx_cache_purge: key index of cache "a" is full/ } @severe;
     }
     if ($s->{class_rejected}) {
         @severe = grep { !/\[emerg\].*cache_purge_traffic_class needs more distinct/ } @severe;
@@ -2103,6 +2110,102 @@ subtest 'PR72: every walk skips descendant links and accepts a linked root' => s
         }
         stop_server($s);
     }
+};
+
+sub index_built {
+    my ($s, $zone) = @_;
+    my $entries;
+    await(sub {
+        ($entries) = read_file("$s->{root}/error.log")
+                     =~ /key index of cache "\Q$zone\E" built with (\d+) entries/;
+        defined $entries;
+    }, "key index of cache $zone was not built", 20);
+    return $entries;
+}
+
+sub keyed_files {
+    my ($s, $key) = @_;
+    my @found;
+    find(sub {
+        return unless -f $_ && /^[0-9a-f]{32}$/;
+        push @found, $File::Find::name if index(read_file($_), "\nKEY: $key\n") >= 0;
+    }, $s->{cache});
+    return @found;
+}
+
+subtest 'key index serves wildcard and purge_all purges' => sub {
+    for my $background (0, 1) {
+        my $name = "index-$background";
+        my $s = start_server($name, background => $background, index => '1m');
+        my $prefix = warm($s);
+        stop_server($s);
+        my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
+        my @kept = map { fixture($s, "/cache/other/$_", $prefix) } 1 .. 8;
+        my $stray = fixture($s, '/cache/indexed/stray', $prefix, "$s->{cache}/stray");
+        unlink "$s->{root}/error.log";
+        $s = start_server($name, background => $background, index => '1m');
+        is(index_built($s, 'a'), 1 + @targets + @kept,
+           'the build indexes the files at their own paths');
+        my $r = request($s, '/cache/indexed/*', 'PURGE');
+        is($r->{status}, 200, 'wildcard answered after its deletions');
+        is($r->{headers}{'cache-purge-code'}, 'purged', 'wildcard reports the purge');
+        ok(!grep({ -e $_ } @targets), 'every indexed match is deleted');
+        ok(!grep({ !-e $_ } @kept), 'keys outside the prefix are kept');
+        ok(-e $stray, 'a file outside its hashed path is not walked to');
+        await(sub { (request($s, '/cache/item')->{headers}{'x-cache'} || '') eq 'HIT' },
+              'item did not warm');
+        my @fresh = keyed_files($s, '/cache/item');
+        is(scalar @fresh, 1, 'item stored');
+        $r = request($s, '/cache/ITE*', 'PURGE');
+        is($r->{status}, 200, 'case-insensitive wildcard answered');
+        ok(!-e $fresh[0], 'an entry recorded by a fill is purged');
+        is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS',
+           'its cache node is invalidated');
+        $r = request($s, '/cache/absent*', 'PURGE');
+        is($r->{headers}{'cache-purge-code'}, 'no_match', 'a wildcard without matches');
+        is(status($s)->{cache}{pending}{total}, 0, 'nothing was queued');
+        $r = request($s, '/all', 'PURGE');
+        is($r->{status}, 200, 'purge_all answered');
+        ok(!grep({ -e $_ } @kept), 'purge_all deletes every indexed file');
+        ok(-e $stray, 'purge_all does not walk either');
+        stop_server($s);
+    }
+};
+
+subtest 'an indexed purge over cache_purge_index_sync_limit is queued' => sub {
+    for my $limit (16, 0) {
+        my %options = (background => 1, index => '1m', sync_limit => $limit);
+        my $s = start_server("index-limit-$limit", %options);
+        my $prefix = warm($s);
+        stop_server($s);
+        my @targets = map { fixture($s, "/cache/many/$_", $prefix) } 1 .. 64;
+        unlink "$s->{root}/error.log";
+        $s = start_server("index-limit-$limit", %options);
+        index_built($s, 'a');
+        my $r = request($s, '/cache/many/*', 'PURGE');
+        is($r->{status}, 202, "limit $limit: the purge is accepted");
+        ok(grep({ !-e $_ } @targets) >= $limit,
+           "limit $limit: the request deleted that many matches first");
+        drain($s);
+        ok(!grep({ -e $_ } @targets), "limit $limit: the queue deletes every match");
+        stop_server($s);
+    }
+};
+
+subtest 'a full key index falls back to the directory walk' => sub {
+    my $s = start_server('index-full', index => '64k', index_full => 1);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @targets = map { fixture($s, "/cache/full/$_", $prefix) } 1 .. 1024;
+    my $stray = fixture($s, '/cache/full/stray', $prefix, "$s->{cache}/stray");
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-full', index => '64k', index_full => 1);
+    await(sub { read_file("$s->{root}/error.log")
+                =~ /key index of cache "a" is full/ }, 'the index did not run full', 20);
+    is(request($s, '/cache/full/*', 'PURGE')->{status}, 202, 'wildcard accepted');
+    drain($s);
+    ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
+    stop_server($s);
 };
 
 subtest 'path protection, concurrent walks and diagnostics' => sub {
