@@ -118,8 +118,10 @@ sub config {
     } 1 .. $s->{extra_namespaces} if $s->{strict} && $s->{extra_namespaces};
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
     my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
+    $index .= " cache_purge_index_reconcile $s->{reconcile};" if $s->{reconcile};
     $index .= " cache_purge_index_sync_limit $s->{sync_limit};"
         if defined $s->{sync_limit};
+    my $inactive = $s->{inactive} || '1h';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
             cache_purge_response_type none;
@@ -216,7 +218,7 @@ http {
     $gateway_http
     client_body_temp_path $s->{root}/client-temp;
     proxy_temp_path $s->{temp};
-    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:2m inactive=1h;
+    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:2m inactive=$inactive;
     proxy_cache_path $s->{cache_b} levels=1:2 keys_zone=b:2m inactive=1h;
     cache_purge_background_queue $background;
     cache_purge_queue_size $s->{capacity};
@@ -2205,6 +2207,56 @@ subtest 'a full key index falls back to the directory walk' => sub {
     is(request($s, '/cache/full/*', 'PURGE')->{status}, 202, 'wildcard accepted');
     drain($s);
     ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
+    stop_server($s);
+};
+
+subtest 'a full key index is emptied and rebuilt from the disk' => sub {
+    my %options = (index => '64k', index_full => 1, reconcile => '3s',
+                   controlled_origin => 1, background => 0);
+    my $s = start_server('index-rebuild', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @fixtures = map { fixture($s, "/cache/fill/$_", $prefix) } 1 .. 300;
+    my $stray = fixture($s, '/cache/late-stray', $prefix, "$s->{cache}/stray");
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-rebuild', %options);
+    await(sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ },
+          'the index did not run full', 20);
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink @fixtures;
+    is(index_built($s, 'a'), 1, 'the rebuild indexes only the files left on disk');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
+    my @stored;
+    await(sub { @stored = keyed_files($s, '/cache/late'); @stored == 1 },
+          'the late response was not stored');
+    is(request($s, '/cache/late*', 'PURGE')->{status}, 200, 'wildcard purged');
+    ok(!-e $stored[0], 'a response stored while the index was full is recorded');
+    ok(-e $stray, 'the purge is served from the rebuilt index');
+    stop_server($s);
+};
+
+subtest 'reconciliation drops the entries of evicted files' => sub {
+    my %options = (index => '1m', reconcile => '1s', inactive => '1s');
+    my $s = start_server('index-reconcile', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    fixture($s, "/cache/evicted/$_", $prefix) for 1 .. 16;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-reconcile', %options);
+    is(index_built($s, 'a'), 17, 'every file is indexed');
+    my $dropped;
+    await(sub {
+        $dropped = 0;
+        $dropped += $_ for read_file("$s->{root}/error.log")
+            =~ /key index of cache "a" dropped (\d+) entries of evicted files/g;
+        $dropped >= 17;
+    }, 'evicted entries were not dropped', 120);
+    is($dropped, 17, 'every evicted entry is dropped once the cache is loaded');
     stop_server($s);
 };
 

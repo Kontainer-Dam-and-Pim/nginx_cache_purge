@@ -249,6 +249,7 @@ struct ngx_http_cache_purge_main_conf_s {
     ngx_http_cache_purge_protection_t  *protection;
     size_t                              index_size;
     ngx_uint_t                          index_sync_limit;
+    time_t                              index_reconcile;
     ngx_array_t                         index_sizes;
     ngx_array_t                         indexes;
     ngx_str_t                           index_pool;

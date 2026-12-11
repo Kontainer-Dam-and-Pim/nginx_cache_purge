@@ -303,7 +303,8 @@ Keeps the key of every cached file in shared memory, one index per cache zone, s
 - A key is recorded when an upstream response is about to be stored, for subrequests too, under both file names a `Vary` response may use.
 - After a start the index is built from the files on disk by a task in the purge queue, in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset) if NGINX has threads. A reload keeps the index. Until it is built, purges walk the directory as they do without it.
 - Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX and are not purged through the index.
-- An index that runs out of memory logs a `crit` message, and purges of that cache walk the directory again.
+- An index that runs out of memory logs a `crit` message, and purges of that cache walk the directory. After `cache_purge_index_reconcile` it is emptied and built again from the disk. A response stored in the meantime is recorded when its request ends.
+- Entries of files that NGINX has evicted or purged are dropped by reconciliation, see `cache_purge_index_reconcile`.
 
 Wildcards match case-insensitively, as in the walk. The directive creates the purge queue zone, so `cache_purge_queue_size` applies to the build task.
 
@@ -316,6 +317,16 @@ Context: http
 ```
 
 With `cache_purge_background_queue on`, a wildcard or `purge_all` purge served by a built key index deletes up to this many matching files in the request, on the event loop, and is answered as without the queue, `200` with the result. A purge that matches more is queued after those deletions and answered `202`, as is any purge while the index is not built. `0` queues every purge.
+
+## `cache_purge_index_reconcile`
+
+```
+Syntax:  cache_purge_index_reconcile <time>;
+Default: 10m
+Context: http
+```
+
+How often each key index is checked against its cache zone, and how long an index that ran out of memory waits before it is rebuilt. A check drops the entries whose cache node is gone, or holds no file and is not in use, a few hundred per purge queue tick. It starts once the cache loader has finished, because until then a missing node does not mean a missing file. Each check that drops entries logs how many at `notice`.
 
 ## `cache_purge_namespace`
 
