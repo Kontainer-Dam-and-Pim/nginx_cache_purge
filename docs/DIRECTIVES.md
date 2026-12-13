@@ -214,6 +214,21 @@ location = /cache_purge_queue_status {
 
 `responses.by_class` appears only when `cache_purge_traffic_class` is configured, so existing replies are unchanged. It lists the names in directive order, for example `"by_class": { "bot": { "hit": 12, "miss": 3, "hit_ratio": 0.800000 } }`.
 
+`cache.index` appears only when `cache_purge_index` keeps an index for this cache, for example `"index": { "state": "ready", "entries": 1024, "size": 1048576, "free": 917504, "builds": 1, "resets": 0, "dropped": 0, "generation": 0 }`. It is one snapshot taken under the index lock:
+
+| Field | Type / unit | Meaning |
+|---|---|---|
+| `state` | String | `empty` before a build, `building`, `ready` while purges use it, `full` after it ran out of memory, `resetting` while a full index is emptied |
+| `entries` | Integer / keys | Keys in the index |
+| `size` | Integer / bytes | Shared memory of the index |
+| `free` | Integer / bytes | Whole free pages of that memory; partly used pages are not counted |
+| `builds` | Integer / builds | Completed builds since the zone was created |
+| `resets` | Integer / resets | Times a full index was emptied to be rebuilt |
+| `dropped` | Integer / keys | Entries reconciliation dropped because NGINX evicted or purged their file |
+| `generation` | Integer | Advances with every reset; a purge that sees it change mid-sweep walks the directory instead |
+
+The counters survive reloads and reset on restart.
+
 `namespaces` lists the configured `cache_purge_namespace` entries, whichever cache this location selects, because the generation state of a namespace is shared by every cache path that uses it. Each entry is one consistent snapshot taken under that namespace's lock. Entries are sampled separately; the list is not a global snapshot:
 
 | Field | Type / unit | Meaning |
