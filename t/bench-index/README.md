@@ -2,7 +2,7 @@
 
 Builds four modules against the same nginx source:
 
-- `walk`: upstream main (`WALK_REF`, default `ef371c3`), which walks the cache directory
+- `walk`: upstream main (`WALK_REF`, default `2c87a8e`), which walks the cache directory
 - `index`: the key index for #93 (`INDEX_REF`, default the `upstream` branch)
 - `master`: this fork's production module (`MASTER_REF`, default `master`)
 - `develop`: the fork's symlink-safe rework of master (`DEVELOP_REF`, default `develop`)
