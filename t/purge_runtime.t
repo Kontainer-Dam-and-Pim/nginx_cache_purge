@@ -4,7 +4,7 @@ use Test::More;
 use Digest::MD5 qw(md5_hex);
 use Compress::Raw::Zlib qw(crc32);
 use Cwd qw(abs_path);
-use File::Basename qw(dirname);
+use File::Basename qw(basename dirname);
 use File::Find qw(find);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
@@ -675,10 +675,16 @@ sub warm {
     return substr($bytes, 0, $offset + 6);
 }
 
+sub hashed_directory {
+    my ($s, $key) = @_;
+    my $digest = md5_hex($key);
+    return "$s->{cache}/" . substr($digest, -1) . '/' . substr($digest, -3, 2);
+}
+
 sub fixture {
     my ($s, $key, $prefix, $directory) = @_;
     my $digest = md5_hex($key);
-    $directory ||= "$s->{cache}/" . substr($digest, -1) . '/' . substr($digest, -3, 2);
+    $directory ||= hashed_directory($s, $key);
     make_path($directory);
     my $path = "$directory/$digest";
     my $native = cache_header_layout();
@@ -2148,33 +2154,74 @@ sub keyed_files {
     return @found;
 }
 
-subtest 'the key index is built from the cache directory' => sub {
-    my $s = start_server('index-build', index => '1m', background => 0);
-    my $prefix = warm($s);
-    stop_server($s);
-    my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
-    my $stray = fixture($s, '/cache/indexed/stray', $prefix, "$s->{cache}/stray");
-    unlink "$s->{root}/error.log";
-    $s = start_server('index-build', index => '1m', background => 0);
-    is(index_built($s, 'a'), 1 + @targets,
-       'the build indexes the files at their own paths');
-    is(request($s, '/cache/indexed/*', 'PURGE')->{status}, 200,
-       'wildcard still answered by the walk');
-    ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
-    stop_server($s);
+subtest 'key index serves wildcard and purge_all purges' => sub {
+    for my $background (0, 1) {
+        my $name = "index-$background";
+        my $s = start_server($name, background => $background, index => '1m');
+        my $prefix = warm($s);
+        stop_server($s);
+        my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
+        my @kept = map { fixture($s, "/cache/other/$_", $prefix) } 1 .. 8;
+        my $stray = fixture($s, '/cache/indexed/stray', $prefix, "$s->{cache}/stray");
+        my %used = map { dirname($_) => 1 } @targets, @kept;
+        my ($level_key) = grep { !$used{hashed_directory($s, $_)} }
+                          map { "/cache/indexed/level-$_" } 1 .. 1000;
+        my @odd = map { fixture($s, $_, $prefix) }
+                  '/cache/indexed/leaf-link', '/cache/indexed/leaf-dir', $level_key;
+        unlink "$s->{root}/error.log";
+        $s = start_server($name, background => $background, index => '1m');
+        is(index_built($s, 'a'), 1 + @targets + @kept + @odd,
+           'the build indexes the files at their own paths');
+        write_file("$s->{root}/outside-leaf", 'kept');
+        unlink $odd[0];
+        symlink "$s->{root}/outside-leaf", $odd[0] or die $!;
+        unlink $odd[1];
+        mkdir $odd[1] or die $!;
+        rename dirname($odd[2]), "$s->{root}/outside-level" or die $!;
+        symlink "$s->{root}/outside-level", dirname($odd[2]) or die $!;
+        my $r = request($s, '/cache/indexed/*', 'PURGE');
+        is($r->{status}, $background ? 202 : 200, 'wildcard accepted');
+        drain($s) if $background;
+        ok(!grep({ -e $_ } @targets), 'every indexed match is deleted');
+        ok(!grep({ !-e $_ } @kept), 'keys outside the prefix are kept');
+        ok(-e $stray, 'a file outside its hashed path is not walked to');
+        ok(!-l $odd[0] && -e "$s->{root}/outside-leaf",
+           'a symlinked file is unlinked, not its target');
+        ok(-d $odd[1], 'a directory at a file path is kept');
+        ok(-e "$s->{root}/outside-level/" . basename($odd[2]),
+           'a symlinked directory is not followed');
+        await(sub { (request($s, '/cache/item')->{headers}{'x-cache'} || '') eq 'HIT' },
+              'item did not warm');
+        my @fresh = keyed_files($s, '/cache/item');
+        is(scalar @fresh, 1, 'item stored');
+        $r = request($s, '/cache/ITE*', 'PURGE');
+        is($r->{status}, $background ? 202 : 200, 'case-insensitive wildcard accepted');
+        drain($s) if $background;
+        ok(!-e $fresh[0], 'an entry recorded by a fill is purged');
+        is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS',
+           'its cache node is invalidated');
+        $r = request($s, '/all', 'PURGE');
+        is($r->{status}, $background ? 202 : 200, 'purge_all accepted');
+        drain($s) if $background;
+        ok(!grep({ -e $_ } @kept), 'purge_all deletes every indexed file');
+        ok(-e $stray, 'purge_all does not walk either');
+        stop_server($s);
+    }
 };
 
-subtest 'a full key index stops its build' => sub {
+subtest 'a full key index falls back to the directory walk' => sub {
     my $s = start_server('index-full', index => $small_index, index_full => 1);
     my $prefix = warm($s);
     stop_server($s);
-    fixture($s, "/cache/full/$_", $prefix) for 1 .. $full_files;
+    my @targets = map { fixture($s, "/cache/full/$_", $prefix) } 1 .. $full_files;
+    my $stray = fixture($s, '/cache/full/stray', $prefix, "$s->{cache}/stray");
     unlink "$s->{root}/error.log";
     $s = start_server('index-full', index => $small_index, index_full => 1);
     await(sub { read_file("$s->{root}/error.log")
                 =~ /key index of cache "a" is full/ }, 'the index did not run full', 20);
-    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
-           'a full index is not reported as built');
+    is(request($s, '/cache/full/*', 'PURGE')->{status}, 202, 'wildcard accepted');
+    drain($s);
+    ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
     stop_server($s);
 };
 
