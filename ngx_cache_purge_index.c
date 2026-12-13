@@ -992,8 +992,8 @@ ngx_http_cache_purge_index_drop(ngx_http_cache_purge_index_t *ix,
 
 
 ngx_int_t
-ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
-    ngx_uint_t limit)
+ngx_http_cache_purge_index_sweep(ngx_http_cache_purge_cursor_t *cursor,
+    ngx_uint_t limit, ngx_msec_t slice)
 {
     ngx_http_cache_purge_index_cursor_t  *ic;
     ngx_http_cache_purge_index_hit_t      hits[NGX_CACHE_PURGE_INDEX_BATCH];
@@ -1008,26 +1008,28 @@ ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
     done = 0;
 
     for ( ;; ) {
-        if (limit && done != 0) {
+        if (limit && done >= limit) {
+            return NGX_AGAIN;
+        }
+
+        if (slice && done != 0) {
             ngx_time_update();
-            if (done >= limit
-                || (ngx_msec_int_t) (ngx_current_msec - start)
-                   >= NGX_CACHE_PURGE_WALK_MSEC)
+            if ((ngx_msec_int_t) (ngx_current_msec - start)
+                >= (ngx_msec_int_t) slice)
             {
                 return NGX_AGAIN;
             }
         }
 
         rc = ngx_http_cache_purge_index_collect(ic, hits,
-                 limit ? ngx_min(limit, NGX_CACHE_PURGE_INDEX_BATCH)
+                 limit ? ngx_min(limit - done, NGX_CACHE_PURGE_INDEX_BATCH)
                        : NGX_CACHE_PURGE_INDEX_BATCH,
                  &count);
 
         if (rc == NGX_DECLINED) {
             ngx_http_cache_purge_index_sweep_close(ic);
             ic->ix = NULL;
-            cursor->started = 0;
-            return ngx_http_cache_purge_walk_step(cursor, limit);
+            return NGX_DECLINED;
         }
 
         for (i = 0; i < count; i++) {
@@ -1035,7 +1037,7 @@ ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
         }
 
         ngx_http_cache_purge_index_drop(ic->ix, ic->generation, hits, count);
-        done += count + 1;
+        done += ngx_max(count, 1);
 
         if (rc == NGX_OK) {
             ngx_http_cache_purge_index_sweep_close(ic);
@@ -1043,6 +1045,24 @@ ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
                                                             : NGX_OK;
         }
     }
+}
+
+
+ngx_int_t
+ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
+    ngx_uint_t limit)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_cache_purge_index_sweep(cursor, limit,
+                                          limit ? NGX_CACHE_PURGE_WALK_MSEC
+                                                : 0);
+    if (rc != NGX_DECLINED) {
+        return rc;
+    }
+
+    cursor->started = 0;
+    return ngx_http_cache_purge_walk_step(cursor, limit);
 }
 
 

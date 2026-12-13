@@ -72,7 +72,7 @@ Default: off
 Context: http
 ```
 
-Enables deferred wildcard and `purge_all` processing. A request returns `202 Accepted` after enqueueing or coalescing with an identical pending or running task. Exact-key purges are unaffected.
+Enables deferred wildcard and `purge_all` processing. A request returns `202 Accepted` after enqueueing or coalescing with an identical pending or running task. Exact-key purges are unaffected. With a built `cache_purge_index`, a purge that matches at most `cache_purge_index_sync_limit` files is completed before the answer instead.
 
 This switch controls legacy wildcard/all behavior. A `cache_purge_key` binding always uses deferred physical cleanup and logical `200` responses, even when this switch is off.
 
@@ -306,6 +306,16 @@ Keeps the key of every cached file in shared memory, one index per cache zone, s
 - An index that runs out of memory, or whose build still cannot read the whole cache directory after its retries, logs a `crit` message, and purges of that cache walk the directory again.
 
 Wildcards match case-insensitively, as in the walk. The directive creates the purge queue zone, so `cache_purge_queue_size` applies to the build task.
+
+## `cache_purge_index_sync_limit`
+
+```
+Syntax:  cache_purge_index_sync_limit <number>;
+Default: 1024
+Context: http
+```
+
+With `cache_purge_background_queue on`, a wildcard or `purge_all` purge served by a built key index deletes up to this many matching files in the request, on the event loop, and is answered as without the queue, `200` with the result. A purge that matches more is queued after those deletions and answered `202`, as is any purge while the index is not built. `0` queues every purge.
 
 ## `cache_purge_namespace`
 
