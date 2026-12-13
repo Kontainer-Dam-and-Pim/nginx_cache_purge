@@ -490,3 +490,27 @@ GET /health
 --- must_die
 --- error_log eval
 qr/"cache_purge_index_sync_limit" directive invalid number/
+
+=== TEST 26a: key index reconciliation interval is accepted
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    cache_purge_index 1m;
+    cache_purge_index_reconcile 30s;
+--- config
+    location /health { return 200 "ok"; }
+--- request
+GET /health
+--- error_code: 200
+--- no_error_log
+[emerg]
+
+=== TEST 26b: key index reconciliation interval must be positive
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    cache_purge_index 1m;
+    cache_purge_index_reconcile 0;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/cache_purge_index_reconcile must be greater than 0/
