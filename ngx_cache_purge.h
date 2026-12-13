@@ -22,6 +22,7 @@
 #define NGX_CACHE_PURGE_THROTTLE_MS_DEFAULT  10  /* milliseconds */
 #define NGX_CACHE_PURGE_KEY_MAX_LEN          512
 #define NGX_CACHE_PURGE_INDEX_KEY_MAX        (NGX_CACHE_PURGE_KEY_MAX_LEN - 1)
+#define NGX_CACHE_PURGE_INDEX_SYNC_LIMIT     1024
 #define NGX_CACHE_PURGE_ENTRY_KEY_MAX        8192
 #define NGX_CACHE_PURGE_STATUS_BODY_MAX      8192
 
@@ -247,6 +248,7 @@ struct ngx_http_cache_purge_main_conf_s {
     ngx_array_t                        *paths;
     ngx_http_cache_purge_protection_t  *protection;
     size_t                              index_size;
+    ngx_uint_t                          index_sync_limit;
     ngx_array_t                         index_sizes;
     ngx_array_t                         indexes;
     ngx_str_t                           index_pool;
@@ -506,6 +508,9 @@ ngx_http_cache_purge_index_init(ngx_conf_t *cf,
 ngx_int_t
 ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
     ngx_uint_t limit);
+ngx_int_t
+ngx_http_cache_purge_index_sweep(ngx_http_cache_purge_cursor_t *cursor,
+    ngx_uint_t limit, ngx_msec_t slice);
 void
 ngx_http_cache_purge_index_sweep_begin(ngx_http_cache_purge_cursor_t *cursor);
 void
