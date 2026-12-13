@@ -51,6 +51,14 @@ ngx_http_cache_purge_foreign(ngx_err_t err)
            || err == NGX_ENOTDIR;
 }
 
+#else
+
+static ngx_inline ngx_uint_t
+ngx_http_cache_purge_plain(ngx_file_info_t *info)
+{
+    return !ngx_is_link(info);
+}
+
 #endif
 
 

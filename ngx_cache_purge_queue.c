@@ -978,6 +978,9 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
         while (work->cursor.top != NULL) {
             ngx_http_cache_purge_walk_close(&work->cursor);
         }
+        if (work->cursor.index.ix != NULL) {
+            ngx_http_cache_purge_index_sweep_close(&work->cursor.index);
+        }
         ngx_shmtx_lock(&queue->shpool->mutex);
     } else if (!ngx_shmtx_trylock(&queue->shpool->mutex)) {
         return NGX_BUSY;
