@@ -6,7 +6,7 @@ HTTP status describes the request outcome. `Cache-Purge-Code` identifies the mod
 
 `200 OK` means the requested synchronous operation or logical invalidation completed. `202 Accepted` means physical cleanup was admitted or coalesced; it can still fail later. Neither response promises that concurrent writers will leave the cache empty forever. These meanings follow [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3).
 
-Generation invalidation returns `200 invalidated`: publication has made the old generation unreachable, while physical cleanup remains pending. Ordinary background wildcard/full purge returns `202 accepted`. A full queue leaves the request waiting for admission; it does not immediately return `202` or turn overload into a synchronous walk.
+Generation invalidation returns `200 invalidated`: publication has made the old generation unreachable, while physical cleanup remains pending. Ordinary background wildcard/full purge returns `202 accepted`, except that a purge served by a built `cache_purge_index` that matches at most `cache_purge_index_sync_limit` files is completed in the request and returns `200 purged` or `200 no_match`. Above the limit the request deletes that many matches and returns `202`; a limit of `0` makes every background purge return `202`. A full queue leaves the request waiting for admission; it does not immediately return `202` or turn overload into a synchronous walk.
 
 The status endpoint reports aggregate queue and cleanup counters. It is not a per-request job monitor: v4 does not issue task IDs or a task `Location`. Inspect cleanup errors and exhausted retries; an accepted request is not proof that every file was deleted.
 
@@ -14,8 +14,8 @@ The status endpoint reports aggregate queue and cleanup counters. It is not a pe
 
 | HTTP | `Cache-Purge-Code` / JSON `code` | Meaning |
 |---|---|---|
-| 200 | `purged` | Matching files were deleted synchronously, or a cached upstream error (an entry with no file) was invalidated; `deleted` counts only unlinked files, so it is `0` in the second case |
-| 200 | `no_match` | The synchronous operation found no matching entry |
+| 200 | `purged` | Matching files were deleted synchronously (also a background purge within the index sync limit), or a cached upstream error (an entry with no file) was invalidated; `deleted` counts only unlinked files, so it is `0` in the second case |
+| 200 | `no_match` | The synchronous operation, or a background purge served by the index, found no matching entry |
 | 202 | `accepted` | Physical cleanup was admitted or coalesced |
 | 200 | `invalidated` | Logical invalidation was published and cleanup admitted |
 | 200 | `status` | Aggregate status snapshot |

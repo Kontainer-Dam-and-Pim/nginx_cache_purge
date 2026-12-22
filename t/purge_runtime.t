@@ -155,6 +155,8 @@ sub config {
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
     my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
     $index .= " cache_purge_index_reconcile $s->{reconcile};" if $s->{reconcile};
+    $index .= " cache_purge_index_sync_limit $s->{sync_limit};"
+        if defined $s->{sync_limit};
     my $inactive = $s->{inactive} || '1h';
     my $keys_zone = $s->{keys_zone} || '2m';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
@@ -2317,8 +2319,8 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
         rename dirname($odd[2]), "$s->{root}/outside-level" or die $!;
         symlink "$s->{root}/outside-level", dirname($odd[2]) or die $!;
         my $r = request($s, '/cache/indexed/*', 'PURGE');
-        is($r->{status}, $background ? 202 : 200, 'wildcard accepted');
-        drain($s) if $background;
+        is($r->{status}, 200, 'wildcard answered after its deletions');
+        is($r->{headers}{'cache-purge-code'}, 'purged', 'wildcard reports the purge');
         ok(!grep({ -e $_ } @targets), 'every indexed match is deleted');
         ok(!grep({ !-e $_ } @kept), 'keys outside the prefix are kept');
         ok(-e $stray, 'a file outside its hashed path is not walked to');
@@ -2332,14 +2334,15 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
         my @fresh = keyed_files($s, '/cache/item');
         is(scalar @fresh, 1, 'item stored');
         $r = request($s, '/cache/ITE*', 'PURGE');
-        is($r->{status}, $background ? 202 : 200, 'case-insensitive wildcard accepted');
-        drain($s) if $background;
+        is($r->{status}, 200, 'case-insensitive wildcard answered');
         ok(!-e $fresh[0], 'an entry recorded by a fill is purged');
         is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS',
            'its cache node is invalidated');
+        $r = request($s, '/cache/absent*', 'PURGE');
+        is($r->{headers}{'cache-purge-code'}, 'no_match', 'a wildcard without matches');
+        is(status($s)->{cache}{pending}{total}, 0, 'nothing was queued');
         $r = request($s, '/all', 'PURGE');
-        is($r->{status}, $background ? 202 : 200, 'purge_all accepted');
-        drain($s) if $background;
+        is($r->{status}, 200, 'purge_all answered');
         ok(!grep({ -e $_ } @kept), 'purge_all deletes every indexed file');
         ok(-e $stray, 'purge_all does not walk either');
         stop_server($s);
@@ -2377,7 +2380,8 @@ my $hold_purge = sub {
 subtest 'an indexed purge outlives the worker that runs it' => sub {
     for my $signal ('KILL', 'TERM') {
         my ($s, $purge, $stray, @targets)
-            = $hold_purge->("index-worker-$signal", worker_killed => $signal eq 'KILL');
+            = $hold_purge->("index-worker-$signal", sync_limit => 0,
+                            worker_killed => $signal eq 'KILL');
         like(finish_request($purge), qr/^HTTP\/1\.1 202 /, 'the purge is accepted');
         my ($worker) = live_workers($s);
         kill $signal, $worker or die $!;
@@ -2400,6 +2404,17 @@ subtest 'an indexed purge walks the directory once its index is emptied' => sub 
     like(finish_request($purge), qr/^HTTP\/1\.1 200 /, 'the purge completes');
     ok(!grep({ -e $_ } @targets), 'every match is deleted');
     ok(!-e $stray, 'the rest of the purge is a walk');
+    stop_server($s);
+};
+
+subtest 'an indexed purge in the request is queued once its index is emptied' => sub {
+    my ($s, $purge, undef, @targets) = $hold_purge->('index-emptied-queued');
+    $s->{keys_zone} = '4m';
+    reload_server($s);
+    release_gate($s);
+    like(finish_request($purge), qr/^HTTP\/1\.1 202 /, 'the rest of the purge is accepted');
+    drain($s);
+    ok(!grep({ -e $_ } @targets), 'every match is deleted');
     stop_server($s);
 };
 }
@@ -2541,6 +2556,47 @@ subtest 'an index is not used while two binaries fill the cache' => sub {
     stop_server($s);
 };
 }
+
+subtest 'an indexed purge over cache_purge_index_sync_limit is queued' => sub {
+    for my $limit (16, 0) {
+        my %options = (background => 1, index => '1m', sync_limit => $limit);
+        my $s = start_server("index-limit-$limit", %options);
+        my $prefix = warm($s);
+        stop_server($s);
+        my @targets = map { fixture($s, "/cache/many/$_", $prefix) } 1 .. 64;
+        unlink "$s->{root}/error.log";
+        $s = start_server("index-limit-$limit", %options);
+        index_built($s, 'a');
+        my $r = request($s, '/cache/many/*', 'PURGE');
+        is($r->{status}, 202, "limit $limit: the purge is accepted");
+        ok(grep({ !-e $_ } @targets) >= $limit,
+           "limit $limit: the request deleted that many matches first");
+        drain($s);
+        ok(!grep({ -e $_ } @targets), "limit $limit: the queue deletes every match");
+        is(status($s)->{cache}{files}{deleted}, scalar @targets,
+           "limit $limit: the status counts the deletions of the request and of the queue");
+        stop_server($s);
+    }
+};
+
+subtest 'an indexed purge of exactly cache_purge_index_sync_limit matches is answered' => sub {
+    my %options = (background => 1, index => '1m', sync_limit => 64);
+    my $s = start_server('index-limit-exact', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @targets = map { fixture($s, "/cache/many/$_", $prefix) } 1 .. 64;
+    my @kept = map { fixture($s, "/cache/more/$_", $prefix) } 1 .. 4;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-limit-exact', %options);
+    index_built($s, 'a');
+    my $r = request($s, '/cache/many/*', 'PURGE');
+    is($r->{status}, 200, 'the purge is answered after its deletions');
+    is($r->{headers}{'cache-purge-code'}, 'purged', 'the answer reports the purge');
+    ok(!grep({ -e $_ } @targets), 'every match is deleted');
+    ok(!grep({ !-e $_ } @kept), 'the keys after the prefix are kept');
+    is(status($s)->{cache}{pending}{total}, 0, 'nothing was queued');
+    stop_server($s);
+};
 
 subtest 'a full key index falls back to the directory walk' => sub {
     my $s = start_server('index-full', index => $small_index, index_full => 1);
@@ -2891,7 +2947,8 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
 sub start_undeletable {
     my ($name, %extra) = @_;
     my ($variant, $unbuilt) = delete @extra{qw(variant unbuilt)};
-    my %options = (index => '1m a=512k', reconcile => '1s', workers => 2, undeletable => 1,
+    my %options = (index => '1m a=512k', reconcile => '1s', sync_limit => 0,
+                   workers => 2, undeletable => 1,
                    gate => md5_hex($variant || '/cache/undeletable'), gate_call => 'unlinkat',
                    %extra);
     my $s = start_server($name, %options);
@@ -2990,11 +3047,11 @@ sub check_overlapping_deletion {
     stop_server($s);
 }
 
-# An exact purge, or its Vary walk, fails to delete the file. A second purge
-# deletes it.
+# An exact purge, its Vary walk, or an indexed purge in the request fails to
+# delete the file. A second purge deletes it.
 sub check_failed_deletion {
-    my ($mode, $s, $again, $status) = @_;
-    my ($file, undef, $purge) = hold_undeletable($s, '/cache/undeletable');
+    my ($mode, $s, $first, $again, $status) = @_;
+    my ($file, undef, $purge) = hold_undeletable($s, $first);
     release_gate($s);
     like(finish_request($purge), qr/^HTTP\/1\.1 500 .*delete_failed/s,
          "$mode: the purge reports the failed deletion");
@@ -3220,13 +3277,17 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     my $emptied = $^O eq 'linux'
         ? start_undeletable('index-discarded', gate_held => md5_hex('/cache/undeletabl0')) : undef;
     check_refilled_deletion(start_undeletable('index-refilled', %refilled)) if $^O eq 'linux';
-    my @wildcard = ('/cache/undeletable*', 202);
+    my ($exact, $wildcard) = ('/cache/undeletable', '/cache/undeletable*');
     my %failed = $^O eq 'linux'
-        ? (exact => [start_undeletable('index-failed-exact', gate_call => 'unlink'), @wildcard],
+        ? (exact => [start_undeletable('index-failed-exact', gate_call => 'unlink'),
+                     $exact, $wildcard, 202],
            variant => [start_undeletable('index-failed-variant',
-                                         variant => '/cache/variant-file'), @wildcard],
+                                         variant => '/cache/variant-file'),
+                       $exact, $wildcard, 202],
            retried => [start_undeletable('index-failed-retried', gate_call => 'unlink',
-                                         vary_aware => 0), '/cache/undeletable', 200]) : ();
+                                         vary_aware => 0), $exact, $exact, 200],
+           answered => [start_undeletable('index-failed-answered', sync_limit => 16),
+                        $wildcard, $wildcard, 200]) : ();
     my %options = (index => '1m a=512k', reconcile => '1s', inactive => '1s',
                    controlled_origin => 1, workers => 1,
                    cache_settings => 'proxy_cache_bypass $http_x_bypass;');
