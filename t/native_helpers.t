@@ -58,7 +58,7 @@ sub function {
     my ($name, $text) = @_;
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
-                 (?:ngx_uint_t|ngx_int_t|ngx_flag_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|
+                 (?:ngx_uint_t|ngx_int_t|ngx_flag_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|off_t|void|u_char|
                     ngx_http_cache_purge_(?:path|stats|queue_item)_t\s+\*|
                     ngx_http_file_cache_node_t\s+\*)\n
                  ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
@@ -168,6 +168,9 @@ subtest 'bounded traversal and allocation-error cleanup' => sub {
     write_file("$tmp/walk.c", fixture('directory_walk_shim') . "$1\n\n"
                . platform_function('de_info')
                . platform_function('file_info')
+               . "#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)\n"
+               . function('foreign', read_file("$root/ngx_cache_purge_posix.h"))
+               . "#endif\n"
                . platform_function('open_dir')
                . join("\n", map { function($_) }
                       qw(walk_name walk_open walk_close walk_step walk))
