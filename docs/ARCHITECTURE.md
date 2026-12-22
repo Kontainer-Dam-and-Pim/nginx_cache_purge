@@ -46,6 +46,8 @@ With generation keys, one physical sweep per cache path and namespace coalesces 
 |---|---|---|
 | Legacy exact key, with or without Vary matching | Request worker; Vary adds a directory walk | After the operation |
 | Wildcard or `purge_all`, background queue off | Request worker, synchronous walk | After the walk |
+| Background task, built key index, at most `cache_purge_index_sync_limit` matches | Request worker, index lookup and unlinks | `200` after the deletions |
+| Background task, built key index, more matches | Request worker deletes up to the limit, then as below | `202` after admission |
 | Background task, selected pool | One pool task per worker at a time | `202` after admission |
 | Background task, no usable thread pool | Worker event loop, incremental slices | `202` after enqueueing |
 | Queue capacity/allocation exhausted | Request waits for admission; no request-bound walk | `202` once admitted |

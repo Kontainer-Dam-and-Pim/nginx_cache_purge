@@ -131,6 +131,8 @@ sub config {
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
     my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
     $index .= " cache_purge_index_reconcile $s->{reconcile};" if $s->{reconcile};
+    $index .= " cache_purge_index_sync_limit $s->{sync_limit};"
+        if defined $s->{sync_limit};
     my $inactive = $s->{inactive} || '1h';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
@@ -2246,8 +2248,8 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
         rename dirname($odd[2]), "$s->{root}/outside-level" or die $!;
         symlink "$s->{root}/outside-level", dirname($odd[2]) or die $!;
         my $r = request($s, '/cache/indexed/*', 'PURGE');
-        is($r->{status}, $background ? 202 : 200, 'wildcard accepted');
-        drain($s) if $background;
+        is($r->{status}, 200, 'wildcard answered after its deletions');
+        is($r->{headers}{'cache-purge-code'}, 'purged', 'wildcard reports the purge');
         ok(!grep({ -e $_ } @targets), 'every indexed match is deleted');
         ok(!grep({ !-e $_ } @kept), 'keys outside the prefix are kept');
         ok(-e $stray, 'a file outside its hashed path is not walked to');
@@ -2261,18 +2263,58 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
         my @fresh = keyed_files($s, '/cache/item');
         is(scalar @fresh, 1, 'item stored');
         $r = request($s, '/cache/ITE*', 'PURGE');
-        is($r->{status}, $background ? 202 : 200, 'case-insensitive wildcard accepted');
-        drain($s) if $background;
+        is($r->{status}, 200, 'case-insensitive wildcard answered');
         ok(!-e $fresh[0], 'an entry recorded by a fill is purged');
         is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS',
            'its cache node is invalidated');
+        $r = request($s, '/cache/absent*', 'PURGE');
+        is($r->{headers}{'cache-purge-code'}, 'no_match', 'a wildcard without matches');
+        is(status($s)->{cache}{pending}{total}, 0, 'nothing was queued');
         $r = request($s, '/all', 'PURGE');
-        is($r->{status}, $background ? 202 : 200, 'purge_all accepted');
-        drain($s) if $background;
+        is($r->{status}, 200, 'purge_all answered');
         ok(!grep({ -e $_ } @kept), 'purge_all deletes every indexed file');
         ok(-e $stray, 'purge_all does not walk either');
         stop_server($s);
     }
+};
+
+subtest 'an indexed purge over cache_purge_index_sync_limit is queued' => sub {
+    for my $limit (16, 0) {
+        my %options = (background => 1, index => '1m', sync_limit => $limit);
+        my $s = start_server("index-limit-$limit", %options);
+        my $prefix = warm($s);
+        stop_server($s);
+        my @targets = map { fixture($s, "/cache/many/$_", $prefix) } 1 .. 64;
+        unlink "$s->{root}/error.log";
+        $s = start_server("index-limit-$limit", %options);
+        index_built($s, 'a');
+        my $r = request($s, '/cache/many/*', 'PURGE');
+        is($r->{status}, 202, "limit $limit: the purge is accepted");
+        ok(grep({ !-e $_ } @targets) >= $limit,
+           "limit $limit: the request deleted that many matches first");
+        drain($s);
+        ok(!grep({ -e $_ } @targets), "limit $limit: the queue deletes every match");
+        stop_server($s);
+    }
+};
+
+subtest 'an indexed purge of exactly cache_purge_index_sync_limit matches is answered' => sub {
+    my %options = (background => 1, index => '1m', sync_limit => 64);
+    my $s = start_server('index-limit-exact', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @targets = map { fixture($s, "/cache/many/$_", $prefix) } 1 .. 64;
+    my @kept = map { fixture($s, "/cache/more/$_", $prefix) } 1 .. 4;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-limit-exact', %options);
+    index_built($s, 'a');
+    my $r = request($s, '/cache/many/*', 'PURGE');
+    is($r->{status}, 200, 'the purge is answered after its deletions');
+    is($r->{headers}{'cache-purge-code'}, 'purged', 'the answer reports the purge');
+    ok(!grep({ -e $_ } @targets), 'every match is deleted');
+    ok(!grep({ !-e $_ } @kept), 'the keys after the prefix are kept');
+    is(status($s)->{cache}{pending}{total}, 0, 'nothing was queued');
+    stop_server($s);
 };
 
 subtest 'a full key index falls back to the directory walk' => sub {
