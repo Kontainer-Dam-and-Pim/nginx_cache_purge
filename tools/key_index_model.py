@@ -12,8 +12,9 @@ is not being emptied. Rule sets:
   f1ce216   the code of that commit: an indexed purge marks entries when it
             collects a batch, exact and Vary purges just before the cache lock
   take      a purge takes the entry and clears the cache node in one step
-  final     take, a build owns files that the node does not account for, and
-            reconciliation releases an entry once its node does
+  final     take, a build owns files that the node does not account for,
+            reconciliation releases an entry once its node does, and an exact
+            purge deletes the file of an owned entry that no node tells of
   restore   final, and a purge restores the node after a failed unlink
 
 Usage: key_index_model.py [--traces] [rule set ...]    (default: final)
@@ -151,9 +152,13 @@ def exact(V, g, l, tok):
     pc = l[0]
     if pc == 0:
         if node is None or not node[0] or not f:
+            if V['retry'] and entry:
+                return [(g, ('left',), 'X no file by the node, entry owned', False)]
             return [(g, ('done',), 'X not cached', False)]
         node = (node[0], node[1] + 1, node[2])
         return [((f, node, counted, entry, idx, gen, faults), (2 if V['acquire_at_act'] else 1,), 'X open', False)]
+    if pc == 'left':
+        return [(g2, ('done',), 'X unlink left file ' + r, False) for g2, r in unlink(g)]
     if pc == 1:
         if records(idx):
             entry = tok
@@ -302,13 +307,14 @@ def trace(seen, s):
         out.append(label)
     return out[::-1]
 
-BASE = dict(acquire_at_act=False, restore=False, build_owns=False, release=False, kill=True,
-            core_race_excluded=True)
+BASE = dict(acquire_at_act=False, restore=False, build_owns=False, release=False, retry=False,
+            kill=True, core_race_excluded=True)
 RULES = {
     'f1ce216': dict(BASE),
     'take':    dict(BASE, acquire_at_act=True),
-    'final':   dict(BASE, acquire_at_act=True, build_owns=True, release=True),
-    'restore': dict(BASE, acquire_at_act=True, build_owns=True, release=True, restore=True),
+    'final':   dict(BASE, acquire_at_act=True, build_owns=True, release=True, retry=True),
+    'restore': dict(BASE, acquire_at_act=True, build_owns=True, release=True, retry=True,
+                    restore=True),
 }
 SCENARIOS = [
     ('two indexed purges, two stores, manager, 2 reconcile passes', ['P', 'P', 'S', 'S', 'M', 'G', 'G'], 1),
