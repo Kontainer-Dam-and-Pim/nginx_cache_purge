@@ -14,7 +14,8 @@ is not being emptied. Rule sets:
   take      a purge takes the entry and clears the cache node in one step
   final     take, a build owns files that the node does not account for,
             reconciliation releases an entry once its node does, and an exact
-            purge deletes the file of an owned entry that no node tells of
+            purge takes an owned entry that no node tells of and deletes
+            its file
   restore   final, and a purge restores the node after a failed unlink
 
 Usage: key_index_model.py [--traces] [rule set ...]    (default: final)
@@ -157,7 +158,14 @@ def exact(V, g, l, tok):
             return [(g, ('done',), 'X not cached', False)]
         node = (node[0], node[1] + 1, node[2])
         return [((f, node, counted, entry, idx, gen, faults), (2 if V['acquire_at_act'] else 1,), 'X open', False)]
-    if pc == 'left':
+    if pc == 'left':                              # take the owned entry, clear the node
+        if not entry:
+            return [(g, ('done',), 'X entry no longer owned', False)]
+        node, counted, go = clear(node, counted)
+        g2 = (f, node, counted, tok, idx, gen, faults)
+        return [(g2, ('unlink-left',) if go else ('done',),
+                 'X acquire+clear left file' if go else 'X manager is deleting, skip', False)]
+    if pc == 'unlink-left':
         return [(g2, ('done',), 'X unlink left file ' + r, False) for g2, r in unlink(g)]
     if pc == 1:
         if records(idx):
